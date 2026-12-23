@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Rocko 3D Studio</title>
+  <link rel="stylesheet" href="shell.css">
+  <style>
+    .grid { display: grid; grid-template-columns: 330px 1fr; gap: var(--gap); padding: var(--pad); flex: 1 1 auto; min-height: 0; overflow: auto; }
+    body[data-mode="compact"] .grid, body[data-mode="short"] .grid { grid-template-columns: 1fr; }
+    .stack { display: flex; flex-direction: column; gap: 10px; min-height: 0; }
+    .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .pill { font-size: 11px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); }
+    .item { border: 1px solid var(--border); border-radius: var(--radius); padding: 8px; display: flex; justify-content: space-between; align-items: center; cursor: pointer; }
+    .item.selected { border-color: var(--accent); }
+    .viewport { width: 100%; height: 360px; background: #0c0f14; border: 1px solid var(--border); border-radius: var(--radius); cursor: grab; display: block; }
+    .viewport:active { cursor: grabbing; }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <div id="shell-status" class="notice" hidden></div>
+    <header class="bar">
+      <strong>Rocko 3D Studio</strong>
+      <span id="rt-pill" class="pill">Checking TRELLIS.2…</span>
+      <button id="btn-refresh" class="btn" type="button">Refresh</button>
+      <button id="btn-runtime" class="btn" type="button">TRELLIS.2 Setup</button>
+    </header>
+    <div id="banner" class="notice" hidden></div>
+
+    <main class="grid">
+      <section class="panel stack">
+        <div class="row" style="justify-content:space-between">
+          <strong>3D Assets</strong>
+          <button id="btn-new" class="btn" type="button">+ New</button>
+        </div>
+        <div id="asset-list" class="stack"></div>
+        <hr style="border:0;border-top:1px solid var(--border);width:100%">
+        <label class="field">Asset Name <input id="a-name" class="field" placeholder="e.g. Sci-Fi Crate"></label>
+        <label class="field">Source Image CAS Ref (sha256:…) <input id="a-img" class="field" placeholder="Optional sha256:... in data/inbox/"></label>
+        <div class="row">
+          <label class="field grow">Seed <input id="a-seed" class="field" type="number" min="0" value="42"></label>
+          <label class="field grow">Steps <input id="a-steps" class="field" type="number" min="1" max="50" value="12"></label>
+        </div>
+        <div class="row">
+          <label class="field grow">Texture Size
+            <select id="a-tex" class="field"><option value="512">512</option><option value="1024" selected>1024</option><option value="2048">2048</option><option value="4096">4096</option></select>
+          </label>
+          <label class="field grow">Target Faces <input id="a-faces" class="field" type="number" min="1000" max="500000" value="50000"></label>
+        </div>
+        <div class="row">
+          <button id="btn-save" class="btn btn-primary" type="button">Save Asset</button>
+          <button id="btn-preflight" class="btn" type="button">Preflight</button>
+          <button id="btn-export" class="btn" type="button">Export GLB</button>
+        </div>
+        <div id="issues" class="stack"></div>
+      </section>
+
+      <section class="panel stack">
+        <div class="row" style="justify-content:space-between">
+          <strong id="vp-label">Interactive 3D Preview (Drag to Orbit)</strong>
+          <div class="row">
+            <button id="btn-spin" class="btn" type="button">Spin: On</button>
+            <button id="btn-load-mesh" class="btn" type="button">Load Preview Mesh</button>
+          </div>
+        </div>
+        <canvas id="viewport" class="viewport" width="640" height="360"></canvas>
+        <div class="row">
+          <span id="mesh-stats" class="pill">Demo Octahedron (generate_3d produces GLB + PBR preview mesh)</span>
+        </div>
+      </section>
+    </main>
+
+    <aside id="drawer-rt" class="drawer" hidden>
+      <div class="row" style="justify-content:space-between">
+        <strong>microsoft/TRELLIS.2 Isolated Runtime</strong>
+        <button id="close-rt" class="btn" type="button">Close</button>
+      </div>
+      <div id="rt-box" class="stack"></div>
+    </aside>
+  </div>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

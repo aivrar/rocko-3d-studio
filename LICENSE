@@ -1,0 +1,30 @@
+MIT License
+
+Copyright (c) 2026 Rocko 3D Studio authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+Limits and UNVERIFIED items:
+- Nothing was run, saved or tested. The tests are unrun, and the total size (about 23 KB) was estimated, not measured.
+- UNVERIFIED: the TRELLIS.2 API in `generate_upstream`. That covers the module names, the `from_pretrained` id, the sampler params, the `to_glb` arguments and `extension_webp`.
+- UNVERIFIED: `trimesh`, `numpy` and `fast_simplification` in the GPU venv. If decimation is missing, the preview uses uniform face subsampling, which is lower quality.
+- UNVERIFIED: the PyYAML 6.0.2 pin, the 24576 MB VRAM figure, the manifest `handler` value `"python"`, and whether the host's `app_state` has other NOT NULL columns.
+- The runtime check is Linux-style (`venv/bin/python`). The `ui/index.html` entrypoint belongs to the UI author and is not in this package.
+- Asset records are capped at 100 in `asset_list`. Changing generation parameters on a ready asset resets it to `draft`, but the old outputs stay on disk until the next generation.
