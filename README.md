@@ -1,19 +1,26 @@
 # Rocko 3D Studio
 
-Image to textured 3D asset (GLB with PBR materials), a wrapper around microsoft/TRELLIS.2. Backend only; the UI lives in `ui/`.
+[![Agent Rocko App](https://img.shields.io/badge/Agent%20Rocko-App%20v1.5-3159ff?style=flat-square)](https://github.com/aivrar/AgentRocko)
+[![License: MIT](https://img.shields.io/badge/license-MIT-22c55e?style=flat-square)](LICENSE)
 
-## Handoff
-- Rocko copies the chosen image to `data/inbox/<64 hex>.<ext>`. `image_ref` is `sha256:<64 hex>`; the hash is re-verified before every run.
-- Outputs go to `data/assets/<asset_id>/`: `model.glb`, `positions.f32`, `indices.u32` (preview, at most 8000 triangles, little-endian), `meta.json`. `asset_export` returns the relative path, SHA-256 and size of the GLB for Rocko's content store.
-- `generate_3d` is the only GPU tool. Start it as a job; it needs a GPU lease.
+Image-to-3D GLB & PBR asset studio for [**Agent Rocko**](https://github.com/aivrar/AgentRocko) ([agentrocko.com](https://agentrocko.com)), wrapping [`microsoft/TRELLIS.2`](https://github.com/microsoft/TRELLIS) inside an isolated GPU runtime with an interactive Canvas 3D orbit preview.
 
-## GPU runtime (not installed by this app)
-The pip step is too short for CUDA wheels, so the manifest only lists PyYAML. Prepare this layout inside the app folder after your approval:
-- `data/runtime/venv` (Python venv), `data/runtime/src` (upstream TRELLIS.2 source), `data/runtime/cache/hf/hub` (weights).
-`runtime_status` lists what is missing and the manual steps. Without the runtime, `generate_3d` returns `runtime.missing`. Weights are never downloaded (`HF_HUB_OFFLINE=1`).
+## Features
 
-## Data and removal
-All state, venvs, caches, logs and outputs are in this app's folder. **Removing the app deletes `data/`**, including generated assets. Export what you need first.
+- **Image to Textured 3D (`GLB` + PBR):** Turn reference images into textured 3D meshes with SHA-256 verified artifact handoff.
+- **Interactive 3D Canvas Preview:** Inspect and drag-to-orbit generated meshes (or the built-in preview mesh) directly inside Agent Rocko's Canvas pane.
+- **Zero-Bloat Base Install:** Core app installs instantly with minimal dependencies; heavy CUDA/PyTorch and `TRELLIS.2` weights stay strictly in an opt-in app-local runtime (`data/runtime/`) under GPU lease governance.
 
-## Notes
-The upstream API call is isolated in `generate_upstream` in `src/trellis_job.py` and is UNVERIFIED. Run tests with `pytest tests/`.
+## Install in Agent Rocko
+
+1. Open [**Agent Rocko**](https://github.com/aivrar/AgentRocko) → **Apps → Discover**.
+2. Search `rocko-3d-studio` (or `topic:agent-rocko-app`) and click **Install**.
+3. Click **Open in Canvas** to preview 3D meshes or run **TRELLIS.2 Setup** when you want GPU generation enabled.
+
+## How Agent Handoff Works
+
+- Input images are verified by `sha256` inside `data/inbox/` before generation.
+- `generate_3d` runs as a GPU-leased background job and writes `model.glb`, lightweight preview geometry (`positions.f32`, `indices.u32`), and `meta.json` under `data/assets/<asset_id>/`.
+- `asset_export` returns verified path, SHA-256, and byte size for Agent Rocko's content store.
+
+Learn more at [agentrocko.com](https://agentrocko.com) · [Agent Rocko](https://github.com/aivrar/AgentRocko).
