@@ -221,6 +221,7 @@ $('btn-save').addEventListener('click', async () => {
       payload.expected_revision = selected.revision;
     }
     const r = await api('asset_save', payload);
+    selected = { ...(selected || {}), ...payload, id: r.asset_id, revision: r.revision };
     banner(`Saved 3D asset ${r.asset_id} (rev ${r.revision}).`);
     await refresh();
   } catch (e) {
