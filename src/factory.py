@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import re
+import stat
 import struct
 import uuid
 from collections import Counter
@@ -25,6 +26,22 @@ PACKS = {
     "gsplat": ("Apache-2.0", "Gaussian training"),
     "supersplat": ("MIT", "Splat viewing and editing"),
     "model_viewer": ("Apache-2.0", "GLB preview"),
+    "ashen_core": ("Apache-2.0", "Lightweight Python 3.14 ModernGL offscreen 3D renderer with trimesh mesh bridge (nkieswetter/ashen-engine, Copyright 2026 Nick — preserve NOTICE)"),
+    "mcp_for_blender": ("GPL-3.0 (v2.4+) / MIT (<=v2.3.4)", "User-installed external Blender MCP & CC0 Poly Haven asset bridge (ahujasid/mcp-for-blender)"),
+    "meshlab": ("GPL-3.0", "User-installed external MeshLab remeshing and filtering CLI (cnr-isti-vclab/meshlab)"),
+    "hunyuan3d2": ("Tencent Community (regional opt-in; excludes EU/UK/KR)", "Opt-in high-resolution image/text-to-3D GPU backend (Tencent-Hunyuan/Hunyuan3D-2)"),
+    "hy_motion": ("Tencent Community (regional opt-in; excludes EU/UK/KR)", "Opt-in text-to-3D character animation GPU backend (Tencent-Hunyuan/HY-Motion-1.0)"),
+    "nerfstudio": ("Apache-2.0", "Opt-in NeRF training studio (nerfstudio-project/nerfstudio)"),
+}
+
+TENCENT_NOTICE = "External regional opt-in. The license excludes the EU, UK, and KR. Check eligibility before use."
+OPT_IN_NOTICES = {
+    "ashen_core": "Use a user-installed Ashen runtime and preserve the upstream NOTICE.",
+    "mcp_for_blender": "Use a user-installed Blender MCP and check the license for its installed version.",
+    "meshlab": "Use a user-installed external MeshLab under GPL-3.0.",
+    "hunyuan3d2": TENCENT_NOTICE,
+    "hy_motion": TENCENT_NOTICE,
+    "nerfstudio": "Use a user-installed external Nerfstudio under Apache-2.0.",
 }
 
 
@@ -49,9 +66,29 @@ def data_root(ctx):
     return Path(ctx["db_path"]).parent.parent / "data"
 
 
+def local_file_stat(path, folders):
+    junction_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None)
+    try:
+        for folder in folders:
+            info = folder.lstat()
+            if (not stat.S_ISDIR(info.st_mode)
+                    or getattr(info, "st_reparse_tag", 0) == junction_tag):
+                return None
+        info = path.lstat()
+    except OSError:
+        return None
+    return info if stat.S_ISREG(info.st_mode) else None
+
+
 def probe(data, name):
     license_id, role = PACKS[name]
-    if name == "trellis2":
+    notice = OPT_IN_NOTICES.get(name)
+    if notice:
+        runtime = data / "runtime"
+        folder = runtime / name
+        marker = local_file_stat(folder / "entrypoint", (data, runtime, folder))
+        missing = [] if marker and marker.st_size > 0 else ["entrypoint"]
+    elif name == "trellis2":
         missing = runner.missing(data)
     else:
         folder = data / "runtime" / name
@@ -59,7 +96,10 @@ def probe(data, name):
         if name in ("triposr", "unirig"):
             files.append("weights")
         missing = [f for f in files if not (folder / f).is_file() or not (folder / f).stat().st_size]
-    return dict(name=name, license=license_id, role=role, ready=not missing, missing=missing)
+    result = dict(name=name, license=license_id, role=role, ready=not missing, missing=missing)
+    if notice:
+        result["opt_in_notice"] = notice
+    return result
 
 
 def backend_catalog(a, ctx):
@@ -145,16 +185,82 @@ def procedural_3d_generate(a, ctx):
                 sha256=hashlib.sha256(payload).hexdigest(), vertex_count=len(points), triangle_count=len(faces))
 
 
-def source(a, ctx, extensions):
+def source(a, ctx, extensions, *, allow_generated=False):
     rel = a.get("relative_path")
-    require(isinstance(rel, str) and re.fullmatch(r"data/(inbox|procedural)/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}", rel),
-            "Choose a file in data/inbox or data/procedural")
+    local = isinstance(rel, str) and re.fullmatch(r"data/(inbox|procedural)/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}", rel)
+    generated = allow_generated and isinstance(rel, str) and re.fullmatch(r"data/assets/[0-9a-f]{32}/model\.glb", rel)
+    message = ("Choose a mesh in data/inbox, data/procedural, or a generated model.glb"
+               if allow_generated else "Choose a file in data/inbox or data/procedural")
+    require(local or generated, message)
     data = data_root(ctx)
     p = data.parent / rel
-    require(p.suffix.lower() in extensions and not data.is_symlink() and not p.parent.is_symlink()
-            and not p.is_symlink() and p.resolve().parent.parent == data.resolve() and p.is_file(),
-            "Missing or unsupported input")
+    require(p.suffix.lower() in extensions, "Missing or unsupported input")
+    if allow_generated:
+        folders = (data, data / "assets", p.parent) if generated else (data, p.parent)
+        require(local_file_stat(p, folders), "Missing or unsupported input")
+    else:
+        require(not data.is_symlink() and not p.parent.is_symlink() and not p.is_symlink()
+                and p.resolve().parent.parent == data.resolve() and p.is_file(),
+                "Missing or unsupported input")
     return p
+
+
+def render_options(a, key, defaults):
+    options = a.get(key, {})
+    require(isinstance(options, dict) and options.keys() <= defaults.keys(), f"Invalid {key} options")
+    return defaults | options
+
+
+def render_number(value, label, low, high):
+    require(type(value) in (int, float) and low <= value <= high, f"{label} must be a number in {low}..{high}")
+    return value
+
+
+def render_vector(value, label):
+    require(isinstance(value, list) and len(value) == 3, f"{label} must have three coordinates")
+    return [render_number(component, label, -1000000, 1000000) for component in value]
+
+
+def ashen_render_plan(a, ctx):
+    require(a.keys() <= {"relative_path", "shape", "size", "camera", "light", "width", "height"},
+            "Unknown render option")
+    require(("relative_path" in a) != ("shape" in a), "Provide exactly one of relative_path or shape")
+    if "shape" in a:
+        shape = choice(a, "shape", ("cube", "pyramid"))
+        size = limit(a, "size", 1, 1000)
+        vertices, faces = primitive(shape, size)
+        mesh = dict(shape=shape, size=size, vertices=list(map(list, vertices)), faces=list(map(list, faces)))
+        prepare = "Use the source vertices and zero-based triangle faces from the procedural primitive."
+    else:
+        require("size" not in a, "size is only supported for procedural shapes")
+        path = source(a, ctx, (".obj", ".glb", ".stl"), allow_generated=True)
+        mesh = dict(relative_path=a["relative_path"], format=path.suffix.lower()[1:])
+        prepare = ("Load the local mesh with trimesh in a trusted offline environment with external "
+                   "resource resolution disabled. Bake scene transforms and triangulate. Use the resulting "
+                   "mesh.vertices and zero-based mesh.faces as vertices and faces.")
+
+    camera = render_options(a, "camera", dict(position=[3, 2, 3], target=[0, 0, 0], fov_degrees=45))
+    for key in ("position", "target"):
+        camera[key] = render_vector(camera[key], f"camera.{key}")
+    require(camera["position"] != camera["target"], "Camera position and target must differ")
+    camera["fov_degrees"] = render_number(camera["fov_degrees"], "camera.fov_degrees", 1, 179)
+    light = render_options(a, "light", dict(direction=[-1, -2, -3], intensity=1))
+    light["direction"] = render_vector(light["direction"], "light.direction")
+    require(any(light["direction"]), "Light direction must be nonzero")
+    light["intensity"] = render_number(light["intensity"], "light.intensity", 0, 10)
+    width = limit(a, "width", 512, 4096)
+    height = limit(a, "height", 512, 4096)
+    backend = probe(data_root(ctx), "ashen_core")
+    return dict(
+        source=mesh, camera=camera, light=light, width=width, height=height,
+        backend=backend, ready=backend["ready"],
+        bridge=dict(call="ashen_core.geometry.triangles(vertices, faces)", steps=[prepare]),
+        plan=[
+            "Center the camera coordinates on the mesh bounds and scale them by the mesh bounding radius.",
+            "Use +Y as camera up, or +Z for a vertical view. Normalize the directional light vector.",
+            "Use the triangle geometry and these settings for an offscreen frame in the user-installed Ashen runtime.",
+        ],
+    )
 
 
 def vector(fields):

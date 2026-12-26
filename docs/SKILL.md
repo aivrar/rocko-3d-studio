@@ -1,4 +1,4 @@
-# 3D Studio 0.2.0 tool guide
+# 3D Studio 0.3.0 tool guide
 
 ## Choose a workflow
 
@@ -10,4 +10,58 @@
 
 ## Offline readiness
 
-Call `backend_catalog` with `{}`. TRELLIS.2 uses its existing runtime checks. Other probes look for a nonempty local file named `entrypoint` under `data/runtime/<backend>/` for triposr (low VRAM), unirig, sand3d, img2threejs, trimesh, manifold3d, open3d, gsplat and supersplat. TripoSR and UniRig also need a nonempty `weights` file there. For model_viewer the probe checks `model-viewer.min.js` instead. These are app-local staging conventions. Readiness indicates file presence only. The factory never downloads, imports or runs these packs.
+Call `backend_catalog` with `{}` to check 17 backends. TRELLIS.2 uses its existing
+runtime checks. Other probes look for a nonempty `entrypoint` file under
+`data/runtime/<backend>/`. TripoSR and UniRig also need a nonempty `weights` file
+there. The `model_viewer` probe checks `model-viewer.min.js` instead.
+
+For the six new entries, use a nonempty regular `entrypoint` file as a marker
+after opting in and staging the backend yourself. Keep its path free of symlinks
+under `data/`. `ready` reports marker presence. The catalog never downloads,
+imports, or runs backend code.
+
+| Backend | License and opt-in |
+| --- | --- |
+| `ashen_core` | Apache-2.0. Use a local Python 3.14 Ashen runtime and preserve the upstream NOTICE (Copyright 2026 Nick). |
+| `mcp_for_blender` | External Blender MCP with a CC0 Poly Haven asset bridge. GPL-3.0 from v2.4, MIT through v2.3.4. |
+| `meshlab` | GPL-3.0. Use an external, user-installed MeshLab. |
+| `hunyuan3d2` | Tencent Community License. Regional GPU opt-in that excludes the EU, UK, and KR. |
+| `hy_motion` | Tencent Community License. Regional GPU opt-in that excludes the EU, UK, and KR. |
+| `nerfstudio` | Apache-2.0. Use an external, user-installed Nerfstudio for NeRF training. |
+
+## Ashen render plans
+
+Call `ashen_render_plan` with exactly one mesh source. Use `relative_path` for an
+existing OBJ, GLB, or STL in `data/inbox/` or `data/procedural/`. For a
+TRELLIS.2 GLB, use the `data/assets/<asset_id>/model.glb` path from `asset_export`.
+Alternatively, set `shape` to `cube` or `pyramid` and optionally set an integer
+`size` from 1 to 1000 (default 1). Symlinked inputs and paths outside the app's
+mesh directories are rejected.
+
+```json
+{
+  "shape": "pyramid",
+  "size": 2,
+  "width": 800,
+  "height": 600,
+  "camera": {"position": [3, 2, 3], "fov_degrees": 45},
+  "light": {"direction": [-1, -2, -3], "intensity": 0.7}
+}
+```
+
+- `width` and `height` are integer pixels from 1 to 4096 and default to 512 each.
+- `camera.position` and `camera.target` default to `[3, 2, 3]` and
+  `[0, 0, 0]`. They must differ. The renderer can place them relative to the
+  center and radius of the mesh bounds. `camera.fov_degrees` ranges from 1 to
+  179 and defaults to 45.
+- `light.direction` defaults to `[-1, -2, -3]` and must be nonzero.
+  `light.intensity` ranges from 0 to 10 and defaults to 1. Each vector takes
+  three finite coordinates in the range −1,000,000 to 1,000,000.
+
+The same arguments and marker state produce the same plan. The planner checks
+file paths and extensions using filesystem metadata. It leaves mesh parsing and
+rendering to a separate, user-controlled offline session. For a file source,
+the bridge recipe uses trimesh with external resource resolution disabled.
+Bake scene transforms, triangulate, and pass vertices and zero-based faces to
+`ashen_core.geometry.triangles(vertices, faces)`. A procedural plan supplies
+the arrays directly. The plan is available even when the Ashen marker is missing.

@@ -19,27 +19,25 @@
     <a href="https://agentrocko.com/"><strong>Website</strong></a> ·
     <a href="https://agentrocko.com/manual/"><strong>User Manual</strong></a> ·
     <a href="https://github.com/aivrar/rocko-3d-studio/wiki"><strong>App Wiki</strong></a> ·
-    <a href="https://github.com/aivrar/rocko-3d-studio/releases"><strong>Releases (<code>v0.2.0</code>)</strong></a> ·
+    <a href="https://github.com/aivrar/rocko-3d-studio/releases"><strong>Releases (<code>v0.3.0</code>)</strong></a> ·
     <a href="https://agentrocko.com/projects/#rocko-apps"><strong>All 11 Rocko Apps</strong></a>
   </p>
 </div>
 
 ---
 
-## What's New in `v0.2.0` (3D Asset Factory)
+## What's New in `v0.3.0`
 
-- **5 New Agent Tools (12 Total):** `procedural_3d_generate`, `rig_plan`, `mesh_repair`, `splat_inspect`, and `backend_catalog` (plus full [`docs/SKILL.md`](docs/SKILL.md)).
-- **CPU Procedural Mesh Generator:** Generate watertight procedural OBJ or self-contained glTF assets (`cube`, `pyramid`, etc.) offline with zero GPU required.
-- **UniRig Skeleton Planning & Mesh Repair:** Plan humanoid/creature rigs for completed TRELLIS.2 assets (`rig_plan`), inspect/repair local STL/OBJ/PLY meshes (`mesh_repair`), and validate Gaussian splat files (`splat_inspect`).
-- **Opt-In Local Backend Catalog (`backend_catalog`):** Read-only detection of local Blender MCP, Open3D, trimesh, MeshLab, UniRig, and gsplat runtimes without installing anything.
+- **Offline Ashen render planning** adds `ashen_render_plan` as the 13th agent tool. Plan an offscreen frame for a local OBJ, GLB, or STL, or for a procedural cube or pyramid. The plan includes camera and light settings and a trimesh-to-Ashen triangle recipe.
+- **17 backends in `backend_catalog`** include Ashen, Blender MCP, MeshLab, Hunyuan3D-2, HY-Motion, and Nerfstudio. Each new entry checks for a user-staged local marker and reports its license and opt-in notice.
 
 ## What It Does
 
-**Rocko 3D Studio** (`v0.2.0`) brings local image-to-3D mesh generation into [**Agent Rocko**](https://github.com/aivrar/AgentRocko) by wrapping [`microsoft/TRELLIS.2`](https://github.com/microsoft/TRELLIS) inside a clean, isolated GPU runtime:
+**Rocko 3D Studio** (`v0.3.0`) brings local image-to-3D mesh generation into Agent Rocko through an isolated TRELLIS.2 GPU runtime. [Agent Rocko](https://github.com/aivrar/AgentRocko) · [TRELLIS.2](https://github.com/microsoft/TRELLIS)
 
 - **Image to Textured 3D (`GLB` + PBR):** Turn reference images into textured 3D meshes with SHA-256 verified artifact handoff.
 - **Interactive 3D Canvas Preview:** Inspect and drag-to-orbit generated meshes directly inside Agent Rocko's Canvas pane.
-- **Zero-Bloat Base Install:** Core app installs instantly with minimal dependencies; CUDA/PyTorch and `TRELLIS.2` weights stay strictly in an opt-in app-local runtime (`data/runtime/`) under GPU lease governance.
+- **Opt-in GPU Runtime:** CUDA, PyTorch, and TRELLIS.2 weights are staged in `data/runtime/`. Generation requires a GPU lease.
 
 ## Install in Agent Rocko
 
@@ -54,6 +52,28 @@
 - Input images are verified by `sha256` inside `data/inbox/` before generation.
 - `generate_3d` runs as a GPU-leased background job writing `model.glb`, preview geometry (`positions.f32`, `indices.u32`), and `meta.json` under `data/assets/<asset_id>/`.
 - `asset_export` returns verified path, SHA-256, and byte size for Agent Rocko's content store.
+- `procedural_3d_generate` creates a cube or pyramid as OBJ or self-contained glTF. `rig_plan` plans UniRig skinning for a generated GLB. `mesh_repair` inspects OBJ and STL topology, and `splat_inspect` reads PLY and SPLAT metadata.
+
+### Plan an Ashen render
+
+Call `ashen_render_plan` with `{"shape":"pyramid","size":2}` or an existing mesh such as
+`{"relative_path":"data/inbox/chair.glb","width":800,"height":600}`. The read-only
+tool checks the mesh path and returns a render plan without opening the mesh or
+starting a renderer. The plan shows how to pass vertices and zero-based faces to
+`ashen_core.geometry.triangles(vertices, faces)` in a user-installed Ashen runtime.
+See the [tool guide](docs/SKILL.md) for camera and lighting options.
+
+To record one of the six new backends after staging it, create a nonempty regular
+`entrypoint` file in `data/runtime/<backend>/`. The catalog reports marker presence only.
+The new backends are external to the MIT app. Preserve Ashen's upstream NOTICE
+and check the license of the installed Blender MCP release. The Tencent
+Community license for Hunyuan3D-2 and HY-Motion excludes the EU, UK, and KR.
+
+Run the backend tests from the repository root.
+
+```sh
+python -m unittest discover -s rocko-3d-studio/tests -v
+```
 
 ---
 
@@ -68,7 +88,7 @@ This app is built for [**Agent Rocko**](https://github.com/aivrar/AgentRocko) �
 | [**Agent Rocko**](https://github.com/aivrar/AgentRocko) | **Core Hub** | Local-first multi-agent AI desktop workspace (Windows & Linux), Canvas apps, Role/Skill Packs & GPU creative studios | [Website](https://agentrocko.com/) · [Wiki](https://github.com/aivrar/AgentRocko/wiki) · [Windows `.exe`](https://github.com/aivrar/AgentRocko/releases/latest) |
 | [**Rocko App Manager**](https://github.com/aivrar/rocko-app-manager) | `v1.2.0` | Starter hub & visual App Builder — pin apps, wrap GitHub repos, design `rocko-app.json` blueprints | [Wiki](https://github.com/aivrar/rocko-app-manager/wiki) · [Releases](https://github.com/aivrar/rocko-app-manager/releases) |
 | [**Rocko DAW**](https://github.com/aivrar/rocko-daw) | `v0.3.0` | AI-native multi-track DAW — Web Audio synth, piano roll, per-track FX rack, deterministic 44.1 kHz game SFX WAVs, MIDI, FluidSynth & ACE-Step 1.5 | [Wiki](https://github.com/aivrar/rocko-daw/wiki) · [Releases](https://github.com/aivrar/rocko-daw/releases) |
-| **Rocko 3D Studio** *(this app)* | `v0.2.0` | 3D Asset Factory — TRELLIS.2 image-to-3D, CPU procedural OBJ/glTF, UniRig planning, mesh repair, Gaussian splat inspection & Canvas 3D preview | [Wiki](https://github.com/aivrar/rocko-3d-studio/wiki) · [Releases](https://github.com/aivrar/rocko-3d-studio/releases) |
+| **Rocko 3D Studio** *(this app)* | `v0.3.0` | TRELLIS.2 image-to-3D, procedural meshes, Ashen render planning, UniRig planning, mesh and splat inspection, and Canvas 3D preview | [Wiki](https://github.com/aivrar/rocko-3d-studio/wiki) · [Releases](https://github.com/aivrar/rocko-3d-studio/releases) |
 | [**Rocko Game Studio**](https://github.com/aivrar/rocko-game-studio) | `v0.1.0` | Co-driven 2D & 3D playable game workbench (Phaser/Three.js/PlayCanvas/Rapier/Rigby2D/PixelFX/jsfxr), live Canvas playtest, HTML5 export & Godot/Unity/Unreal bridges | [Wiki](https://github.com/aivrar/rocko-game-studio/wiki) · [Releases](https://github.com/aivrar/rocko-game-studio/releases) |
 | [**Rocko CAD Studio**](https://github.com/aivrar/rocko-cad-studio) | `v0.1.0` | Code-first parametric mechanical CAD & 3D printing workbench in millimeters — 3D Canvas preview, printability checks, CadQuery scripts & binary STL/OBJ export | [Wiki](https://github.com/aivrar/rocko-cad-studio/wiki) · [Releases](https://github.com/aivrar/rocko-cad-studio/releases) |
 | [**Rocko Motion Studio**](https://github.com/aivrar/rocko-motion-studio) | `v0.1.0` | Code-first 60 FPS motion graphics, explainers & launch video workbench — shot recipes, beat-synced timeline, Brand Kits, `brag_from_repo`, HTML export & VME handoff | [Wiki](https://github.com/aivrar/rocko-motion-studio/wiki) · [Releases](https://github.com/aivrar/rocko-motion-studio/releases) |

@@ -204,7 +204,8 @@ def rig_plan(a, ctx):
 
 TOOLS = {f.__name__: f for f in (asset_list, asset_save, preflight, generate_3d, mesh_preview,
                                  asset_export, runtime_status, rig_plan, factory.backend_catalog,
-                                 factory.procedural_3d_generate, factory.mesh_repair, factory.splat_inspect)}
+                                 factory.procedural_3d_generate, factory.mesh_repair, factory.splat_inspect,
+                                 factory.ashen_render_plan)}
 
 
 def invoke(tool, arguments, context):
