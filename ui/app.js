@@ -29,8 +29,8 @@ function banner(msg, danger = false) {
   el.hidden = !msg;
 }
 
-async function api(tool, args = {}) {
-  const raw = await host.invoke(tool, args);
+async function api(tool, payload = {}) {
+  const raw = await host.invoke(tool, payload);
   const res =
     raw && typeof raw === 'object' && raw.result && typeof raw.result === 'object' && !Array.isArray(raw.result)
       ? raw.result
@@ -137,7 +137,7 @@ async function refresh() {
 
 function renderRt(rt) {
   const box = $('rt-box');
-  box.innerHTML = '';
+  box.replaceChildren();
   const n = document.createElement('div');
   n.className = 'notice';
   n.textContent = rt.ready ? 'TRELLIS.2 GPU runtime verified.' : 'Optional TRELLIS.2 GPU runtime not installed yet. Nothing downloads automatically.';
@@ -162,7 +162,7 @@ function renderRt(rt) {
 
 function renderAssets() {
   const box = $('asset-list');
-  box.innerHTML = '';
+  box.replaceChildren();
   if (!assets.length) {
     const d = document.createElement('div');
     d.style.color = 'var(--muted)';
@@ -233,7 +233,7 @@ $('btn-preflight').addEventListener('click', async () => {
   try {
     const r = await api('preflight', { asset_id: selected.id });
     const box = $('issues');
-    box.innerHTML = '';
+    box.replaceChildren();
     for (const iss of r.issues || []) {
       const n = document.createElement('div');
       n.className = 'notice';
@@ -260,3 +260,39 @@ host = connect(APP_ID, {
   onInit: () => refresh().catch((e) => banner(e.message, true)),
   onState: () => refresh().catch(() => {}),
 });
+
+for (const form of document.querySelectorAll('.factory form')) {
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    const output = form.nextElementSibling;
+    const button = form.querySelector('button');
+    const tool = form.dataset.tool;
+    const payload = Object.fromEntries(new FormData(form));
+    for (const field of form.querySelectorAll('input[type=number]')) {
+      payload[field.name] = field.valueAsNumber;
+    }
+    if (tool === 'rig_plan') {
+      if (!selected) {
+        output.textContent = 'Select a generated asset first.';
+        return;
+      }
+      payload.asset_id = selected.id;
+    }
+    button.disabled = true;
+    output.textContent = 'Working…';
+    try {
+      const result = await api(tool, payload);
+      if (tool === 'procedural_3d_generate' && result.relative_path && result.format === 'obj') {
+        $('repair-path').value = result.relative_path;
+      }
+      output.textContent = tool === 'backend_catalog'
+        ? result.backends.map(pack => pack.name + ' · ' + pack.role + ' · ' +
+            (pack.ready ? 'Files present' : 'Missing ' + pack.missing.join(', '))).join('\n')
+        : JSON.stringify(result, null, 2);
+    } catch (error) {
+      output.textContent = error.message;
+    } finally {
+      button.disabled = false;
+    }
+  });
+}

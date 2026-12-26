@@ -10,6 +10,7 @@ from contextlib import closing
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import factory
 import runner  # noqa: E402
 import store  # noqa: E402
 from store import Fail  # noqa: E402
@@ -197,8 +198,13 @@ def runtime_status(a, ctx):
     return {"ready": not miss, "missing": miss, "steps": runner.STEPS}
 
 
+def rig_plan(a, ctx):
+    return factory.rig_job(a, ctx, asset_export(a, ctx))
+
+
 TOOLS = {f.__name__: f for f in (asset_list, asset_save, preflight, generate_3d, mesh_preview,
-                                 asset_export, runtime_status)}
+                                 asset_export, runtime_status, rig_plan, factory.backend_catalog,
+                                 factory.procedural_3d_generate, factory.mesh_repair, factory.splat_inspect)}
 
 
 def invoke(tool, arguments, context):
