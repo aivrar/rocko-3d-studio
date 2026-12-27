@@ -3,14 +3,18 @@ import base64
 import hashlib
 import json
 import math
+import os
 import re
+import shutil
 import stat
 import struct
 import uuid
 from collections import Counter
+from contextlib import closing
 from pathlib import Path
 
 import runner
+import store
 from store import Fail
 
 
@@ -156,11 +160,67 @@ def encode_mesh(points, faces, fmt):
     return json.dumps(doc).encode()
 
 
+def preview_buffers(points, faces):
+    positions = b"".join(struct.pack("<3f", *p) for p in points)
+    indices = b"".join(struct.pack("<3I", *f) for f in faces)
+    return positions, indices
+
+
+def encode_glb(points, faces):
+    positions, indices = preview_buffers(points, faces)
+    bin_body = positions + indices
+    bin_pad = (-len(bin_body)) % 4
+    bin_chunk = bin_body + (b"\x00" * bin_pad)
+    doc = {
+        "asset": {"version": "2.0", "generator": "rocko-3d-studio"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]}],
+        "buffers": [{"byteLength": len(bin_body)}],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": 0, "byteLength": len(positions), "target": 34962},
+            {"buffer": 0, "byteOffset": len(positions), "byteLength": len(indices), "target": 34963},
+        ],
+        "accessors": [
+            {
+                "bufferView": 0,
+                "componentType": 5126,
+                "type": "VEC3",
+                "count": len(points),
+                "min": [float(v) for v in map(min, zip(*points))],
+                "max": [float(v) for v in map(max, zip(*points))],
+            },
+            {
+                "bufferView": 1,
+                "componentType": 5125,
+                "type": "SCALAR",
+                "count": len(faces) * 3,
+            },
+        ],
+    }
+    json_body = json.dumps(doc, separators=(",", ":")).encode("utf-8")
+    json_pad = (-len(json_body)) % 4
+    json_chunk = json_body + (b" " * json_pad)
+    total = 12 + 8 + len(json_chunk) + 8 + len(bin_chunk)
+    return (
+        struct.pack("<4sII", b"glTF", 2, total)
+        + struct.pack("<II", len(json_chunk), 0x4E4F534A)
+        + json_chunk
+        + struct.pack("<II", len(bin_chunk), 0x004E4942)
+        + bin_chunk
+    )
+
+
 def procedural_3d_generate(a, ctx):
     backend = choice(a, "backend", ("stdlib", "sand3d", "img2threejs"))
     shape = choice(a, "shape", ("cube", "pyramid"))
     size = limit(a, "size", 1, 1000)
     fmt = choice(a, "format", ("obj", "gltf"))
+    aid = a.get("asset_id")
+    if aid is not None:
+        require(isinstance(aid, str) and bool(store.ID_RE.fullmatch(aid)),
+                "asset_id must be 32 lowercase hex characters")
     data = data_root(ctx)
     result = dict(shape=shape, size=size, format=fmt)
     if backend != "stdlib":
@@ -171,6 +231,10 @@ def procedural_3d_generate(a, ctx):
                     plan=[action, f"Center a {size} unit {shape} at the origin", f"Export {fmt} and check scale"])
     if ctx.get("read_only"):
         raise Fail("tri.read_only", "App is in read-only mode")
+    if aid is not None:
+        with closing(store.connect(ctx["db_path"], True)) as c:
+            if store.get(c, aid) is None:
+                raise Fail("tri.not_found", "Asset not found")
     folder = data / "procedural"
     require(folder.resolve().parent == data.resolve() and data.resolve().parent == data.parent.resolve()
             and folder.resolve().drive.lower() != "c:" and not folder.is_symlink() and not data.is_symlink(),
@@ -181,8 +245,34 @@ def procedural_3d_generate(a, ctx):
     path = folder / (uuid.uuid4().hex + "." + fmt)
     with path.open("xb") as out:
         out.write(payload)
-    return dict(result, relative_path="data/procedural/" + path.name, bytes=len(payload),
-                sha256=hashlib.sha256(payload).hexdigest(), vertex_count=len(points), triangle_count=len(faces))
+    out_result = dict(result, relative_path="data/procedural/" + path.name, bytes=len(payload),
+                      sha256=hashlib.sha256(payload).hexdigest(), vertex_count=len(points), triangle_count=len(faces))
+    if aid is not None:
+        assets_dir = data / "assets"
+        adir = assets_dir / aid
+        require(not data.is_symlink() and not assets_dir.is_symlink() and not adir.is_symlink()
+                and adir.resolve().parent.parent == data.resolve()
+                and adir.resolve().drive.lower() != "c:", "Unsafe asset directory")
+        glb_bytes = encode_glb(points, faces)
+        positions, indices = preview_buffers(points, faces)
+        meta_bytes = json.dumps({"source": "procedural", "shape": shape, "size": size,
+                                 "vertex_count": len(points), "triangle_count": len(faces)}).encode("utf-8")
+        work = adir / (".work-" + uuid.uuid4().hex[:8])
+        work.mkdir(parents=True, exist_ok=True)
+        try:
+            (work / "model.glb").write_bytes(glb_bytes)
+            (work / "positions.f32").write_bytes(positions)
+            (work / "indices.u32").write_bytes(indices)
+            (work / "meta.json").write_bytes(meta_bytes)
+            for fname in ("model.glb", "positions.f32", "indices.u32", "meta.json"):
+                os.replace(work / fname, adir / fname)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+        glb_sha = hashlib.sha256(glb_bytes).hexdigest()
+        with closing(store.connect(ctx["db_path"], False)) as c:
+            store.write(c, "procedural", lambda x: store.set_status(x, aid, "ready", glb_sha))
+        out_result.update(asset_id=aid, asset_relative_path=f"data/assets/{aid}/model.glb", asset_sha256=glb_sha)
+    return out_result
 
 
 def source(a, ctx, extensions, *, allow_generated=False):

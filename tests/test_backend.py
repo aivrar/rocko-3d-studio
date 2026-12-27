@@ -387,3 +387,24 @@ class BackendTests(unittest.TestCase):
         report = self.success("splat_inspect", relative_path="data/inbox/cloud.ply")
         self.assertEqual(report["properties"], ["x", "y", "z"])
         self.assertFalse(report["gaussian"])
+
+    def test_procedural_attaches_glb_and_preview_to_asset(self):
+        missing = call(self.context, "procedural_3d_generate", shape="cube", asset_id="0" * 32)
+        self.assertFalse(missing["ok"])
+        self.assertEqual(missing["error"]["code"], "tri.not_found")
+        saved = self.success("asset_save", name="Procedural Cube", image_ref="", seed=1,
+                             steps=12, texture_size=1024, target_faces=10000)
+        aid = saved["asset_id"]
+        gen = self.success("procedural_3d_generate", shape="cube", size=2, format="obj", asset_id=aid)
+        self.assertEqual(gen["asset_id"], aid)
+        self.assertEqual(gen["asset_relative_path"], f"data/assets/{aid}/model.glb")
+        glb_path = self.root / gen["asset_relative_path"]
+        self.assertTrue(glb_path.read_bytes().startswith(b"glTF"))
+        exported = self.success("asset_export", asset_id=aid)
+        self.assertEqual(exported["sha256"], gen["asset_sha256"])
+        pos = self.success("mesh_preview", asset_id=aid, part="positions", offset=0)
+        idx = self.success("mesh_preview", asset_id=aid, part="indices", offset=0)
+        self.assertEqual(len(base64.b64decode(pos["base64"])), 8 * 12)
+        self.assertEqual(len(base64.b64decode(idx["base64"])), 12 * 12)
+        rig = self.success("rig_plan", asset_id=aid, skeleton="generic")
+        self.assertEqual(rig["sha256"], gen["asset_sha256"])
