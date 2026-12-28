@@ -8,12 +8,15 @@ import re
 import shutil
 import stat
 import struct
+import subprocess
+import time
 import uuid
 from collections import Counter
 from contextlib import closing
 from pathlib import Path
 
 import runner
+import runtimes
 import showcase_mesh
 import store
 from store import Fail
@@ -88,13 +91,15 @@ def local_file_stat(path, folders):
 def probe(data, name):
     license_id, role = PACKS[name]
     notice = OPT_IN_NOTICES.get(name)
-    if notice:
+    if name == "trellis2":
+        missing = runner.missing(data)
+    elif name in runtimes.INSTALLABLE_BACKENDS and runtimes.probe_managed_ready_lstat_only(name, data):
+        missing = []
+    elif notice:
         runtime = data / "runtime"
         folder = runtime / name
         marker = local_file_stat(folder / "entrypoint", (data, runtime, folder))
         missing = [] if marker and marker.st_size > 0 else ["entrypoint"]
-    elif name == "trellis2":
-        missing = runner.missing(data)
     else:
         folder = data / "runtime" / name
         files = ["model-viewer.min.js"] if name == "model_viewer" else ["entrypoint"]
@@ -444,6 +449,168 @@ def ashen_render_plan(a, ctx):
             "Use the triangle geometry and these settings for an offscreen frame in the user-installed Ashen runtime.",
         ],
     )
+
+
+def _png_dimensions(raw: bytes):
+    if len(raw) < 24 or raw[:8] != b"\x89PNG\r\n\x1a\n" or raw[12:16] != b"IHDR":
+        return None
+    return struct.unpack_from(">II", raw, 16)
+
+
+def ashen_render_execute(a, ctx):
+    if ctx.get("read_only"):
+        raise Fail("tri.read_only", "App is in read-only mode")
+    allowed_keys = {
+        "relative_path", "shape", "size", "width", "height",
+        "samples", "camera", "light", "output_name", "timeout_seconds",
+    }
+    require(a.keys() <= allowed_keys, "Unknown render option")
+    require(("relative_path" in a) != ("shape" in a), "Provide exactly one of relative_path or shape")
+
+    data = runtimes.validate_safe_path(data_root(ctx))
+    receipt, _ = runtimes.read_verified_receipt("ashen_core", data)
+    if receipt is None:
+        raise Fail(
+            "runtime.not_installed",
+            "Ashen Core is not installed. Run backend_install(backend='ashen_core', accept_license=True) first.",
+        )
+
+    width = limit(a, "width", 1280, 4096)
+    height = limit(a, "height", 720, 4096)
+    require(width >= 64 and height >= 64, "width and height must be at least 64 pixels")
+    samples = limit(a, "samples", 1, 16)
+    timeout_seconds = limit(a, "timeout_seconds", 120, 300)
+    require(timeout_seconds >= 5, "timeout_seconds must be 5..300")
+
+    camera = render_options(a, "camera", dict(position=[2.4, 1.5, 2.4], target=[0.0, 0.0, 0.0], fov_degrees=42))
+    for key in ("position", "target"):
+        camera[key] = render_vector(camera[key], f"camera.{key}")
+    require(camera["position"] != camera["target"], "Camera position and target must differ")
+    camera["fov_degrees"] = render_number(camera["fov_degrees"], "camera.fov_degrees", 1, 179)
+
+    light = render_options(a, "light", dict(direction=[-1.0, -1.8, -2.2], intensity=1.1))
+    light["direction"] = render_vector(light["direction"], "light.direction")
+    require(any(light["direction"]), "Light direction must be nonzero")
+    light["intensity"] = render_number(light["intensity"], "light.intensity", 0, 10)
+
+    out_name = a.get("output_name")
+    if out_name is not None:
+        require(isinstance(out_name, str) and bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,115}", out_name.strip())),
+                "Invalid output_name")
+        stem = out_name.strip()
+        filename = stem if stem.lower().endswith(".png") else stem + ".png"
+    else:
+        filename = f"ashen_{uuid.uuid4().hex[:12]}.png"
+
+    renders_dir = runtimes.validate_safe_path(data / "renders")
+    require(renders_dir.parent == data, "Unsafe renders directory")
+    renders_dir.mkdir(parents=True, exist_ok=True)
+    out_png = runtimes.validate_safe_path(renders_dir / filename)
+    require(out_png.parent == renders_dir, "Unsafe render output path")
+
+    paths = runtimes.backend_paths("ashen_core", data)
+    repo_dir = runtimes.validate_safe_path(receipt.get("src_dir") or receipt.get("repo_dir") or paths["repo_dir"])
+    ashen_roots = runtimes._discover_ashen_python_roots(repo_dir)
+
+    spec = {
+        "output_path": str(out_png),
+        "width": width,
+        "height": height,
+        "samples": samples,
+        "camera": camera,
+        "light": light,
+        "ashen_roots": [str(r) for r in ashen_roots],
+    }
+
+    if "shape" in a:
+        shape = choice(a, "shape", ("cube", "pyramid", "valkyrie_drone"))
+        size = limit(a, "size", 1, 1000)
+        pts, faces, face_mats = procedural_mesh(shape, size)
+        spec["vertices"] = [list(p) for p in pts]
+        spec["faces"] = [list(f) for f in faces]
+        if face_mats is not None:
+            spec["face_materials"] = list(face_mats)
+        source_info = {"shape": shape, "size": size}
+    else:
+        require("size" not in a, "size is only supported for procedural shapes")
+        mesh_path = source(a, ctx, (".obj", ".glb", ".stl"), allow_generated=True)
+        spec["mesh_path"] = str(runtimes.validate_safe_path(mesh_path))
+        source_info = {"relative_path": a["relative_path"], "format": mesh_path.suffix.lower()[1:]}
+
+    paths["tmp_dir"].mkdir(parents=True, exist_ok=True)
+    spec_path = runtimes.validate_safe_path(paths["tmp_dir"] / f"ashen_spec_{uuid.uuid4().hex[:10]}.json")
+    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+
+    venv_py = str(receipt.get("venv_python") or paths["venv_python"])
+    renderer_script = Path(__file__).resolve().with_name("ashen_renderer.py")
+    env = runtimes._build_isolated_env(paths["tmp_dir"], paths["cache_dir"], extra_pythonpath=ashen_roots)
+    env["PYTHONNOUSERSITE"] = "1"
+
+    started = time.monotonic()
+    try:
+        proc = subprocess.run(
+            [venv_py, str(renderer_script), str(spec_path)],
+            cwd=str(renders_dir),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout_seconds,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise Fail("runtime.timeout", f"Ashen render timed out after {timeout_seconds}s")
+    except OSError as exc:
+        raise Fail("runtime.render_failed", f"Failed to start Ashen renderer: {exc}")
+    finally:
+        spec_path.unlink(missing_ok=True)
+
+    if proc.returncode != 0:
+        err_detail = (proc.stderr or proc.stdout or "").strip()[:500]
+        raise Fail("runtime.render_failed", f"Ashen render failed (exit {proc.returncode}): {err_detail}")
+
+    meta_out = None
+    for line in reversed((proc.stdout or "").splitlines()):
+        line = line.strip()
+        if line.startswith("{") and line.endswith("}"):
+            try:
+                meta_out = json.loads(line)
+                break
+            except ValueError:
+                pass
+    if not isinstance(meta_out, dict):
+        raise Fail("runtime.render_failed", "Ashen renderer did not emit a valid JSON result")
+    if not out_png.is_file():
+        raise Fail("runtime.render_failed", "Ashen renderer did not write the output PNG")
+
+    raw_png = out_png.read_bytes()
+    dims = _png_dimensions(raw_png)
+    if dims is None:
+        raise Fail("runtime.render_failed", "Rendered file is not a valid PNG image")
+    actual_w, actual_h = dims
+    logs_text = str(meta_out.get("logs") or "")
+    if proc.stderr and proc.stderr.strip():
+        logs_text = (logs_text + "\n" + proc.stderr.strip()).strip()
+    if len(logs_text) > 4000:
+        logs_text = logs_text[:3985] + "\n...[truncated]"
+
+    return {
+        "relative_path": f"data/renders/{out_png.name}",
+        "bytes": len(raw_png),
+        "sha256": hashlib.sha256(raw_png).hexdigest(),
+        "width": int(actual_w),
+        "height": int(actual_h),
+        "samples": samples,
+        "renderer_used": str(meta_out.get("renderer_used") or "unknown"),
+        "fallback_used": bool(meta_out.get("fallback_used", False)),
+        "ashen_module": str(meta_out.get("ashen_module") or ""),
+        "vertex_count": int(meta_out.get("vertex_count") or 0),
+        "triangle_count": int(meta_out.get("triangle_count") or 0),
+        "elapsed_seconds": round(float(meta_out.get("elapsed_seconds") or (time.monotonic() - started)), 3),
+        "logs": logs_text,
+        "source": source_info,
+    }
 
 
 def vector(fields):

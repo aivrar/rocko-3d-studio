@@ -9,6 +9,11 @@ let assets = [];
 let selected = null;
 let loadedAssetId = null;
 let loadingPreview = false;
+let backendStatuses = [];
+let sharedRuntimesDir = '';
+let statusPollTimer = null;
+const licenseAcceptedMap = new Map();
+const reuseTorchMap = new Map();
 
 // Clean fallback faceted crystal prism shown briefly before live asset loads
 const FALLBACK_POSITIONS = new Float32Array([
@@ -180,11 +185,86 @@ async function loadPreviewMesh({ silent = false, resetCamera = false } = {}) {
   }
 }
 
+function setDrawerNotice(msg, danger = false) {
+  const el = $('rt-action-notice');
+  if (!el) return;
+  el.textContent = msg;
+  el.dataset.tone = danger ? 'danger' : 'info';
+  el.hidden = !msg;
+}
+
+function scheduleStatusPolling() {
+  const anyInstalling = backendStatuses.some((b) => b.state === 'installing');
+  if (anyInstalling && !statusPollTimer) {
+    statusPollTimer = setInterval(() => {
+      refreshBackends({ silent: true }).catch(() => {});
+    }, 1500);
+  } else if (!anyInstalling && statusPollTimer) {
+    clearInterval(statusPollTimer);
+    statusPollTimer = null;
+  }
+}
+
+async function refreshBackends({ silent = false } = {}) {
+  try {
+    const res = await api('backend_install_status', { log_lines: 35 });
+    backendStatuses = res.backends || [];
+    sharedRuntimesDir = res.shared_runtimes_dir || '';
+    const readyCount = backendStatuses.filter((b) => b.state === 'ready').length;
+    const installingCount = backendStatuses.filter((b) => b.state === 'installing').length;
+    const pill = $('rt-pill');
+    if (pill) {
+      if (installingCount > 0) {
+        pill.textContent = `Backends: ${readyCount}/${backendStatuses.length} Ready · ${installingCount} Installing…`;
+        pill.className = 'pill pill-accent';
+      } else if (readyCount > 0) {
+        pill.textContent = `Backends: ${readyCount}/${backendStatuses.length} Ready`;
+        pill.className = 'pill pill-ready';
+      } else {
+        pill.textContent = `Backends: 0/${backendStatuses.length} Installed`;
+        pill.className = 'pill';
+      }
+    }
+    const spEl = $('rt-shared-path');
+    if (spEl && sharedRuntimesDir) {
+      spEl.textContent = `Shared runtimes (3D + Motion Studio): ${sharedRuntimesDir}`;
+    }
+    renderBackendsPanel();
+    scheduleStatusPolling();
+  } catch (e) {
+    if (!silent) banner(e.message, true);
+  }
+}
+
+async function triggerAshenRender({ width = 1280, height = 720, samples = 1, sourceMode = 'selected', customPath = '' } = {}) {
+  const payload = { width, height, samples };
+  if (sourceMode === 'path') {
+    if (!customPath) throw new Error('Enter a mesh path (data/inbox/..., data/procedural/..., or data/assets/.../model.glb).');
+    payload.relative_path = customPath;
+  } else if (sourceMode === 'cube' || sourceMode === 'pyramid' || sourceMode === 'valkyrie_drone') {
+    payload.shape = sourceMode;
+    payload.size = 2;
+  } else if (selected && selected.status === 'ready') {
+    payload.relative_path = `data/assets/${selected.id}/model.glb`;
+  } else {
+    payload.shape = 'valkyrie_drone';
+    payload.size = 2;
+  }
+  const result = await api('ashen_render_execute', payload);
+  const outEl = $('ashen-render-out');
+  if (outEl) outEl.textContent = JSON.stringify(result, null, 2);
+  banner(
+    `Ashen Core rendered ${result.relative_path} (${result.width}x${result.height}, ${result.bytes.toLocaleString()} bytes, renderer: ${result.renderer_used}).`
+  );
+  setDrawerNotice(
+    `Rendered ${result.relative_path} (${result.width}x${result.height}, ${result.bytes.toLocaleString()} bytes, ${result.renderer_used}).`
+  );
+  return result;
+}
+
 async function refresh() {
-  const [aR, rtR] = await Promise.all([api('asset_list'), api('runtime_status')]);
+  const [aR] = await Promise.all([api('asset_list'), refreshBackends({ silent: true })]);
   assets = aR.assets || [];
-  $('rt-pill').textContent = rtR.ready ? 'TRELLIS.2: Ready' : `TRELLIS.2: Optional (${(rtR.missing || []).length} missing)`;
-  renderRt(rtR);
 
   // Preserve current selection or auto-select the top showcase/ready asset
   if (selected) {
@@ -204,29 +284,200 @@ async function refresh() {
   }
 }
 
-function renderRt(rt) {
+function renderBackendsPanel() {
   const box = $('rt-box');
+  if (!box) return;
   box.replaceChildren();
-  const n = document.createElement('div');
-  n.className = 'notice';
-  n.textContent = rt.ready ? 'TRELLIS.2 GPU runtime verified.' : 'Optional TRELLIS.2 GPU runtime not installed yet. Nothing downloads automatically.';
-  box.appendChild(n);
-  if ((rt.missing || []).length) {
-    const ul = document.createElement('ul');
-    for (const m of rt.missing) {
-      const li = document.createElement('li');
-      li.textContent = m;
-      ul.appendChild(li);
+  if (!backendStatuses.length) {
+    const n = document.createElement('div');
+    n.className = 'notice';
+    n.style.margin = '0';
+    n.textContent = 'Loading 3D backend statuses…';
+    box.appendChild(n);
+    return;
+  }
+
+  for (const b of backendStatuses) {
+    const card = document.createElement('div');
+    card.className = `backend-card is-${b.state || 'not_installed'}`;
+
+    const head = document.createElement('div');
+    head.className = 'backend-head';
+
+    const titleWrap = document.createElement('div');
+    titleWrap.className = 'backend-title';
+    const nameEl = document.createElement('span');
+    nameEl.textContent = b.display_name || b.backend;
+    titleWrap.appendChild(nameEl);
+
+    const repoBadge = document.createElement('span');
+    repoBadge.className = 'pill';
+    repoBadge.textContent = b.repo || b.backend;
+    titleWrap.appendChild(repoBadge);
+
+    if (b.shared_runtime) {
+      const sharedPill = document.createElement('span');
+      sharedPill.className = 'pill pill-accent';
+      sharedPill.textContent = 'SHARED';
+      titleWrap.appendChild(sharedPill);
     }
-    box.appendChild(ul);
+
+    const statusBadge = document.createElement('span');
+    if (b.state === 'ready') {
+      statusBadge.className = 'pill pill-ready';
+      statusBadge.textContent = 'READY';
+    } else if (b.state === 'installing') {
+      statusBadge.className = 'pill pill-accent';
+      statusBadge.textContent = `INSTALLING · ${(b.phase || 'working').toUpperCase()}`;
+    } else if (b.state === 'failed') {
+      statusBadge.className = 'pill pill-danger';
+      statusBadge.textContent = 'FAILED';
+    } else {
+      statusBadge.className = 'pill';
+      statusBadge.textContent = 'NOT INSTALLED';
+    }
+
+    head.append(titleWrap, statusBadge);
+    card.appendChild(head);
+
+    const metaEl = document.createElement('div');
+    metaEl.className = 'backend-meta';
+    metaEl.textContent = `${b.role || ''} · License: ${b.license || 'See upstream'}`;
+    card.appendChild(metaEl);
+
+    if (b.regional_notice) {
+      const reg = document.createElement('div');
+      reg.className = 'backend-regional';
+      reg.textContent = b.regional_notice;
+      card.appendChild(reg);
+    }
+
+    const licLabel = document.createElement('label');
+    licLabel.className = 'backend-check';
+    const licCb = document.createElement('input');
+    licCb.type = 'checkbox';
+    licCb.checked = Boolean(licenseAcceptedMap.get(b.backend) || b.state === 'ready');
+    licCb.addEventListener('change', () => {
+      licenseAcceptedMap.set(b.backend, licCb.checked);
+    });
+    const licSpan = document.createElement('span');
+    licSpan.textContent = `I accept ${b.license || 'upstream'} license terms${b.regional_notice ? ' & regional eligibility' : ''}.`;
+    licLabel.append(licCb, licSpan);
+    card.appendChild(licLabel);
+
+    let torchCb = null;
+    if (b.gpu) {
+      const tLabel = document.createElement('label');
+      tLabel.className = 'backend-check';
+      torchCb = document.createElement('input');
+      torchCb.type = 'checkbox';
+      torchCb.checked = reuseTorchMap.has(b.backend) ? reuseTorchMap.get(b.backend) : true;
+      torchCb.addEventListener('change', () => {
+        reuseTorchMap.set(b.backend, torchCb.checked);
+      });
+      const tSpan = document.createElement('span');
+      tSpan.textContent = 'Reuse system PyTorch (--system-site-packages)';
+      tLabel.append(torchCb, tSpan);
+      card.appendChild(tLabel);
+    }
+
+    const actions = document.createElement('div');
+    actions.className = 'row';
+
+    const btnInstall = document.createElement('button');
+    btnInstall.type = 'button';
+    btnInstall.className = b.state === 'ready' ? 'btn btn-xs' : 'btn btn-xs btn-primary';
+    btnInstall.textContent =
+      b.state === 'installing' ? 'Installing…' : b.state === 'ready' ? 'Reinstall' : 'Install';
+    btnInstall.disabled = b.state === 'installing';
+    btnInstall.addEventListener('click', async () => {
+      const accepted = Boolean(licCb.checked);
+      licenseAcceptedMap.set(b.backend, accepted);
+      btnInstall.disabled = true;
+      setDrawerNotice(`Starting install for ${b.display_name || b.backend}…`);
+      try {
+        const res = await api('backend_install', {
+          backend: b.backend,
+          accept_license: accepted,
+          reuse_system_torch: torchCb ? Boolean(torchCb.checked) : false,
+          force: b.state === 'ready' || b.state === 'failed',
+          background: true,
+        });
+        setDrawerNotice(
+          `${b.display_name || b.backend}: ${res.state} (${res.phase || 'active'})${res.pid ? ` · pid ${res.pid}` : ''}.`
+        );
+        await refreshBackends({ silent: true });
+      } catch (err) {
+        setDrawerNotice(err.message, true);
+        btnInstall.disabled = false;
+      }
+    });
+    actions.appendChild(btnInstall);
+
+    const btnRemove = document.createElement('button');
+    btnRemove.type = 'button';
+    btnRemove.className = 'btn btn-xs btn-danger';
+    btnRemove.textContent = 'Remove';
+    btnRemove.disabled = b.state === 'not_installed' || b.state === 'installing';
+    btnRemove.addEventListener('click', async () => {
+      btnRemove.disabled = true;
+      setDrawerNotice(`Removing ${b.display_name || b.backend}…`);
+      try {
+        const res = await api('backend_remove', { backend: b.backend });
+        setDrawerNotice(
+          `Removed ${b.display_name || b.backend}.${res.warning ? ' ' + res.warning : ''}`
+        );
+        await refreshBackends({ silent: true });
+      } catch (err) {
+        setDrawerNotice(err.message, true);
+        await refreshBackends({ silent: true });
+      }
+    });
+    actions.appendChild(btnRemove);
+
+    if (b.backend === 'ashen_core') {
+      const btnRender = document.createElement('button');
+      btnRender.type = 'button';
+      btnRender.className = 'btn btn-xs';
+      btnRender.textContent = 'Render with Ashen Core';
+      btnRender.disabled = b.state !== 'ready';
+      btnRender.addEventListener('click', async () => {
+        btnRender.disabled = true;
+        setDrawerNotice('Rendering with Ashen Core…');
+        try {
+          await triggerAshenRender();
+        } catch (err) {
+          setDrawerNotice(err.message, true);
+        } finally {
+          btnRender.disabled = b.state !== 'ready';
+        }
+      });
+      actions.appendChild(btnRender);
+    }
+
+    card.appendChild(actions);
+
+    if (b.installed_path || b.notes || b.error_message) {
+      const pInfo = document.createElement('div');
+      pInfo.className = 'backend-path';
+      const parts = [];
+      if (b.installed_path) parts.push(`Path: ${b.installed_path}`);
+      if (b.version) parts.push(`Rev: ${b.version.slice(0, 12)}`);
+      if (b.notes) parts.push(b.notes);
+      if (b.error_message) parts.push(`Error: ${b.error_message}`);
+      pInfo.textContent = parts.join(' · ');
+      card.appendChild(pInfo);
+    }
+
+    if (b.log_tail) {
+      const pre = document.createElement('pre');
+      pre.className = 'backend-log';
+      pre.textContent = b.log_tail;
+      card.appendChild(pre);
+    }
+
+    box.appendChild(card);
   }
-  const ol = document.createElement('ol');
-  for (const s of rt.steps || []) {
-    const li = document.createElement('li');
-    li.textContent = s;
-    ol.appendChild(li);
-  }
-  box.appendChild(ol);
 }
 
 function renderAssets() {
@@ -313,8 +564,23 @@ $('btn-spin').addEventListener('click', () => {
 
 $('btn-load-mesh').addEventListener('click', () => loadPreviewMesh({ silent: false, resetCamera: true }));
 $('btn-refresh').addEventListener('click', () => refresh().catch((e) => banner(e.message, true)));
-$('btn-runtime').addEventListener('click', () => { $('drawer-rt').hidden = false; });
+$('btn-runtime').addEventListener('click', () => {
+  $('drawer-rt').hidden = false;
+  refreshBackends().catch((e) => setDrawerNotice(e.message, true));
+});
+$('btn-rt-refresh').addEventListener('click', () => refreshBackends().catch((e) => setDrawerNotice(e.message, true)));
 $('close-rt').addEventListener('click', () => { $('drawer-rt').hidden = true; });
+$('btn-ashen-quick').addEventListener('click', async () => {
+  const btn = $('btn-ashen-quick');
+  btn.disabled = true;
+  try {
+    await triggerAshenRender();
+  } catch (e) {
+    banner(e.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+});
 $('btn-new').addEventListener('click', () => {
   selected = null;
   $('a-name').value = '';
@@ -388,6 +654,35 @@ for (const form of document.querySelectorAll('.factory form')) {
     for (const field of form.querySelectorAll('input[type=number]')) {
       payload[field.name] = field.valueAsNumber;
     }
+    if (tool === 'ashen_render_execute') {
+      const mode = payload.source_mode || 'selected';
+      const customPath = (payload.relative_path || '').trim();
+      delete payload.source_mode;
+      delete payload.relative_path;
+      button.disabled = true;
+      output.textContent = 'Rendering with Ashen Core…';
+      try {
+        await triggerAshenRender({
+          width: payload.width || 1280,
+          height: payload.height || 720,
+          samples: payload.samples || 1,
+          sourceMode: mode,
+          customPath,
+        });
+      } catch (error) {
+        output.textContent = error.message;
+        banner(error.message, true);
+      } finally {
+        button.disabled = false;
+      }
+      return;
+    }
+    if (tool === 'backend_run') {
+      if (!payload.input_path?.trim()) delete payload.input_path;
+      else payload.input_path = payload.input_path.trim();
+      if (!payload.prompt?.trim()) delete payload.prompt;
+      else payload.prompt = payload.prompt.trim();
+    }
     if (tool === 'rig_plan') {
       if (!selected) {
         output.textContent = 'Select a generated asset first.';
@@ -401,6 +696,7 @@ for (const form of document.querySelectorAll('.factory form')) {
       const result = await api(tool, payload);
       if (tool === 'procedural_3d_generate' && result.relative_path && result.format === 'obj') {
         $('repair-path').value = result.relative_path;
+        if ($('ashen-mesh-path')) $('ashen-mesh-path').value = result.relative_path;
       }
       output.textContent = tool === 'backend_catalog'
         ? result.backends.map((pack) => pack.name + ' · ' + pack.role + ' · ' +

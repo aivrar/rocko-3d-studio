@@ -12,6 +12,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import factory
 import runner  # noqa: E402
+import runtimes  # noqa: E402
 import store  # noqa: E402
 from store import Fail  # noqa: E402
 
@@ -211,7 +212,9 @@ def rig_plan(a, ctx):
 TOOLS = {f.__name__: f for f in (asset_list, asset_save, preflight, generate_3d, mesh_preview,
                                  asset_export, runtime_status, rig_plan, factory.backend_catalog,
                                  factory.procedural_3d_generate, factory.mesh_repair, factory.splat_inspect,
-                                 factory.ashen_render_plan)}
+                                 factory.ashen_render_plan, factory.ashen_render_execute,
+                                 runtimes.backend_install, runtimes.backend_install_status,
+                                 runtimes.backend_remove, runtimes.backend_run)}
 
 
 def invoke(tool, arguments, context):

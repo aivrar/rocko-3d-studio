@@ -1,67 +1,52 @@
-# 3D Studio 0.3.1 tool guide
+# 3D Studio 0.4.0 tool guide
 
-## Choose a workflow
+## 1-Click 3D Backends & Live Execution
 
-- For a static image, call `asset_save` with an inbox image reference, then `preflight` and `runtime_status`. Request a GPU lease before `generate_3d`. Use `asset_list` to recover IDs and revisions, `mesh_preview` to stream positions and indices, and `asset_export` to verify the GLB.
-- Call `rig_plan` with that `asset_id`, optional `skeleton` (humanoid, quadruped or generic) and `max_bones` (1–256, default 64). Check the returned SHA and UniRig readiness. Review deformation and the four-weight limit before a Rocko Game Studio handoff. This tool only plans rigging.
-- Call `procedural_3d_generate` with `{"shape":"pyramid","size":2,"format":"obj"}`. The default stdlib backend writes a centered cube or pyramid, integer size 1–1000, under `data/procedural/`. Use `gltf` for an embedded glTF 2.0 buffer. Preserve the returned SHA-256 and relative path. These files are independent of the GLB library. Selecting backend `sand3d` or `img2threejs` returns a Python or Three.js plan without writing files.
-- Pass the OBJ receipt's `relative_path` or an inbox path such as `data/inbox/part.stl` to `mesh_repair`. ASCII and binary STL are supported. Use meshes up to 8 MiB and 100,000 triangles. Check bounds, non-unit normals, degenerate faces and winding. Watertightness checks edge incidence after fan triangulation, with exact coordinate welding for STL. It cannot rule out self-intersections. Set `target_faces` (1–500000) and `format` (glb, gltf, obj or stl) for a conversion plan. No mesh is rewritten.
-- Call `splat_inspect` with `{"relative_path":"data/inbox/scene.ply"}` or a packed 32-byte-per-point .splat. The inspector reads up to 64 KiB of PLY header. It reports declared counts and infers Gaussian attributes without validating the full payload. Review the viewing and training plan before using SuperSplat or gsplat.
+Rocko 3D Studio `v0.4.0` supports **1-click installation, live install progress, safe removal, and live execution** for 7 opt-in 3D backends — with all caches, `PIP_CACHE_DIR`, and `TMPDIR` strictly confined inside portable runtime `.tmp` directories (never C: or `/mnt/c`).
 
-## Offline readiness
+| Backend | Repo | License & Notes | Runtime Location |
+| --- | --- | --- | --- |
+| `ashen_core` | `nkieswetter/ashen-engine` | Apache-2.0 code + CC-BY-4.0 sample art (Copyright 2026 Nick — preserves `Ashen Core/NOTICE`, `LICENSE.txt`, `CC-BY-4.0.txt`). | Portable shared runtime: `$ROCKO_SHARED_RUNTIMES_DIR/ashen_core` or `<apps_root>/_shared_runtimes/ashen_core` (shared with Rocko Motion Studio!) |
+| `trellis2` | `microsoft/TRELLIS.2` | MIT. Installs into `data/runtime/src` and `data/runtime/venv` so `generate_3d` works immediately once weights are in `data/runtime/cache/hf/hub`. | `data/runtime/trellis2` (+ `data/runtime/{src,venv,cache}`) |
+| `triposr` | `VAST-AI-Research/TripoSR` | MIT. Low-VRAM single-image 3D reconstruction. | `data/runtime/triposr/{repo,venv}` |
+| `unirig` | `VAST-AI-Research/UniRig` | MIT. Automatic skeleton & skinning weights. | `data/runtime/unirig/{repo,venv}` |
+| `hunyuan3d2` | `Tencent-Hunyuan/Hunyuan3D-2` | Tencent Community License — **regional opt-in excluding EU, UK, and KR**. | `data/runtime/hunyuan3d2/{repo,venv}` |
+| `hy_motion` | `Tencent-Hunyuan/HY-Motion-1.0` | Tencent Community License — **regional opt-in excluding EU, UK, and KR**. | `data/runtime/hy_motion/{repo,venv}` |
+| `nerfstudio` | `nerfstudio-project/nerfstudio` | Apache-2.0. NeRF & Gaussian Splatting training studio. | `data/runtime/nerfstudio/{repo,venv}` |
 
-Call `backend_catalog` with `{}` to check 17 backends. TRELLIS.2 uses its existing
-runtime checks. Other probes look for a nonempty `entrypoint` file under
-`data/runtime/<backend>/`. TripoSR and UniRig also need a nonempty `weights` file
-there. The `model_viewer` probe checks `model-viewer.min.js` instead.
+### Backend lifecycle tools
 
-For the six new entries, use a nonempty regular `entrypoint` file as a marker
-after opting in and staging the backend yourself. Keep its path free of symlinks
-under `data/`. `ready` reports marker presence. The catalog never downloads,
-imports, or runs backend code.
+- **`backend_install`**: Call with `{"backend": "ashen_core", "accept_license": true}` (or any of the 6 GPU backends, optionally `"reuse_system_torch": true` to create the venv with `--system-site-packages`).
+  - Calling with `accept_license: false` (or omitting it) returns `runtime.license_required` with exact license text, URL, and regional eligibility notes (including EU/UK/KR exclusions for `hunyuan3d2` and `hy_motion`).
+  - For `ashen_core`, clones into `SHARED_RUNTIMES/ashen_core/src`, installs `moderngl`, `glcontext`, `pillow`, `numpy`, `trimesh`, wires `ashen_core_rocko.pth` pointing to `Ashen Core/src` (working cleanly across Python 3.12–3.14), verifies imports, and writes atomic `install.json` (recognized by both 3D Studio and Motion Studio).
+  - For GPU backends, spawns a detached background installer process tracking live phases in `data/runtime/<backend>/install_state.json` and `install.log`, writing atomic `install.json` on completion.
+- **`backend_install_status`**: Read-only check returning `state` (`not_installed`, `installing`, `ready`, `failed`), `phase`, `pid`, `installed_path`, and `log_tail` for a single backend or all 7 when `backend` is omitted.
+- **`backend_remove`**: Safely removes a managed runtime directory. Refuses (`runtime.busy`) if an install process, `backend_run` process, or `generate_3d` GPU job is active.
+- **`backend_run`**: Invokes an installed backend's isolated venv CLI/entrypoint cleanly with bounded `timeout_seconds`, optional `input_path`, `prompt`, and `args`, capturing stdout, stderr, `data/runs/<backend>/<run_id>/run.log`, and output artifact receipts.
 
-| Backend | License and opt-in |
-| --- | --- |
-| `ashen_core` | Apache-2.0. Use a local Python 3.14 Ashen runtime and preserve the upstream NOTICE (Copyright 2026 Nick). |
-| `mcp_for_blender` | External Blender MCP with a CC0 Poly Haven asset bridge. GPL-3.0 from v2.4, MIT through v2.3.4. |
-| `meshlab` | GPL-3.0. Use an external, user-installed MeshLab. |
-| `hunyuan3d2` | Tencent Community License. Regional GPU opt-in that excludes the EU, UK, and KR. |
-| `hy_motion` | Tencent Community License. Regional GPU opt-in that excludes the EU, UK, and KR. |
-| `nerfstudio` | Apache-2.0. Use an external, user-installed Nerfstudio for NeRF training. |
+## Live Ashen Core Offscreen Rendering (`ashen_render_execute`)
 
-## Ashen render plans
-
-Call `ashen_render_plan` with exactly one mesh source. Use `relative_path` for an
-existing OBJ, GLB, or STL in `data/inbox/` or `data/procedural/`. For a
-TRELLIS.2 GLB, use the `data/assets/<asset_id>/model.glb` path from `asset_export`.
-Alternatively, set `shape` to `cube` or `pyramid` and optionally set an integer
-`size` from 1 to 1000 (default 1). Symlinked inputs and paths outside the app's
-mesh directories are rejected.
+After installing `ashen_core`, call `ashen_render_execute` with either `relative_path` (an `.obj`, `.glb`, or `.stl` under `data/inbox/`, `data/procedural/`, or `data/assets/<id>/model.glb`) OR `shape` (`cube`, `pyramid`, or `valkyrie_drone`):
 
 ```json
 {
-  "shape": "pyramid",
+  "shape": "valkyrie_drone",
   "size": 2,
-  "width": 800,
-  "height": 600,
-  "camera": {"position": [3, 2, 3], "fov_degrees": 45},
-  "light": {"direction": [-1, -2, -3], "intensity": 0.7}
+  "width": 1280,
+  "height": 720,
+  "samples": 1,
+  "camera": {"position": [2.4, 1.5, 2.4], "target": [0, 0, 0], "fov_degrees": 42}
 }
 ```
 
-- `width` and `height` are integer pixels from 1 to 4096 and default to 512 each.
-- `camera.position` and `camera.target` default to `[3, 2, 3]` and
-  `[0, 0, 0]`. They must differ. The renderer can place them relative to the
-  center and radius of the mesh bounds. `camera.fov_degrees` ranges from 1 to
-  179 and defaults to 45.
-- `light.direction` defaults to `[-1, -2, -3]` and must be nonzero.
-  `light.intensity` ranges from 0 to 10 and defaults to 1. Each vector takes
-  three finite coordinates in the range −1,000,000 to 1,000,000.
+- Renders a real shaded 3D PNG into `data/renders/` using `ashen_core` + `moderngl` offscreen EGL/headless context (with automatic clean Z-buffered/Pillow shaded fallback ONLY if headless GL driver fails, clearly reporting `renderer_used`, `fallback_used`, exact PNG path, dimensions, byte size, SHA-256, and logs).
+- `ashen_render_plan` remains available as a read-only offline planner without executing the renderer.
 
-The same arguments and marker state produce the same plan. The planner checks
-file paths and extensions using filesystem metadata. It leaves mesh parsing and
-rendering to a separate, user-controlled offline session. For a file source,
-the bridge recipe uses trimesh with external resource resolution disabled.
-Bake scene transforms, triangulate, and pass vertices and zero-based faces to
-`ashen_core.geometry.triangles(vertices, faces)`. A procedural plan supplies
-the arrays directly. The plan is available even when the Ashen marker is missing.
+## Core Asset, Procedural, Rigging & Inspection Workflows
+
+- **Image-to-3D (TRELLIS.2):** Call `asset_save` with an inbox image reference, then `preflight` and `runtime_status`. Request a GPU lease before `generate_3d`. Use `asset_list` to recover IDs and revisions, `mesh_preview` to stream positions/indices/materials, and `asset_export` to verify the GLB.
+- **Procedural 3D:** Call `procedural_3d_generate` with `{"shape":"valkyrie_drone","size":2,"format":"obj"}` (or `cube`/`pyramid`, `gltf`, optional `asset_id` to attach a PBR GLB + preview mesh). Selecting `sand3d` or `img2threejs` returns an offline plan.
+- **Mesh Inspection & Repair:** Call `mesh_repair` on OBJ or ASCII/binary STL (up to 8 MiB / 100,000 triangles) to verify watertightness, winding consistency, degenerate faces, bounds, and conversion plan.
+- **Rigging Plan:** Call `rig_plan` with `asset_id`, optional `skeleton` (`humanoid`, `quadruped`, `generic`), and `max_bones` (1–256).
+- **Gaussian Splats:** Call `splat_inspect` on `.ply` or packed 32-byte `.splat` files.
+- **Catalog:** Call `backend_catalog` with `{}` to inspect metadata-only presence for all 17 3D ecosystem backends (never opens files or launches processes).

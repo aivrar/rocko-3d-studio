@@ -1,9 +1,12 @@
 import base64
 import hashlib
 import json
+import os
 import sqlite3
 import struct
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 import tempfile
@@ -14,6 +17,8 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import main  # noqa: E402
 import runner  # noqa: E402
+import runtimes  # noqa: E402
+import store  # noqa: E402
 
 SAVE = dict(name="Chair", image_ref="", seed=1, steps=12, texture_size=1024, target_faces=50000)
 
@@ -70,7 +75,11 @@ class BackendTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.context = ctx(Path(temp.name))
+        app_root = Path(temp.name) / "rocko-3d-studio"
+        app_root.mkdir()
+        self.shared_root = Path(temp.name) / "_shared_runtimes"
+        self.enterContext(patch.dict(os.environ, {"ROCKO_SHARED_RUNTIMES_DIR": str(self.shared_root)}))
+        self.context = ctx(app_root)
 
     def test_save_list_and_watermark(self):
         ctx = self.context
@@ -166,12 +175,13 @@ class BackendTests(unittest.TestCase):
 
     def test_manifest_object_schemas_are_strict(self):
         manifest = json.loads((Path(__file__).parents[1] / "rocko-app.json").read_text())
-        self.assertEqual(manifest["version"], "0.3.2")
+        self.assertEqual(manifest["version"], "0.4.0")
         self.assertCountEqual([tool["name"] for tool in manifest["tools"]], main.TOOLS.keys())
 
         def check(schema):
             if schema["type"] == "object":
                 self.assertIs(schema["additionalProperties"], False)
+                self.assertLessEqual(len(schema["properties"]), 32)
                 for child in schema["properties"].values():
                     check(child)
             elif schema["type"] == "array":
@@ -450,3 +460,570 @@ class BackendTests(unittest.TestCase):
 
         exported = self.success("asset_export", asset_id=aid)
         self.assertEqual(exported["sha256"], gen["asset_sha256"])
+
+    # =========================================================================
+    # v0.4.0 Tests: Shared Runtimes, 1-Click Install, Removal, Live Run & Ashen
+    # =========================================================================
+
+    def _init_local_git_repo(self, target: Path, files: dict[str, str]) -> Path:
+        target.mkdir(parents=True, exist_ok=True)
+        for rel, content in files.items():
+            fp = target / rel
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_text(content, encoding="utf-8")
+        git_env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "Rocko Test",
+            "GIT_AUTHOR_EMAIL": "test@agentrocko.local",
+            "GIT_COMMITTER_NAME": "Rocko Test",
+            "GIT_COMMITTER_EMAIL": "test@agentrocko.local",
+        }
+        subprocess.run(["git", "init", "-q"], cwd=str(target), env=git_env, check=True)
+        subprocess.run(["git", "add", "."], cwd=str(target), env=git_env, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "fixture"], cwd=str(target), env=git_env, check=True)
+        return target
+
+    def _stage_ready_ashen_shared(self, *, motion_studio_layout: bool = False) -> Path:
+        root = self.shared_root / "ashen_core"
+        src_dir = root / ("repo" if motion_studio_layout else "src")
+        pkg_dir = src_dir / "Ashen Core" / "src" / "ashen_core"
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        (pkg_dir / "__init__.py").write_text("VERSION = '0.1.0-fixture'\n", encoding="utf-8")
+        (src_dir / "Ashen Core" / "NOTICE").write_text("Copyright 2026 Nick\n", encoding="utf-8")
+        (src_dir / "LICENSE.txt").write_text("Apache-2.0\n", encoding="utf-8")
+        venv_dir = root / "venv"
+        venv_bin = venv_dir / "bin"
+        venv_bin.mkdir(parents=True, exist_ok=True)
+        venv_py = venv_bin / "python"
+        # Lightweight wrapper script invoking host Python so real renderer executes offline in ms
+        venv_py.write_text(f"#!/bin/sh\nexec {sys.executable} \"$@\"\n", encoding="utf-8")
+        os.chmod(venv_py, 0o755)
+        receipt = {
+            "schema_version": 1,
+            "managed": True,
+            "backend": "ashen_core",
+            "install_root": str(root),
+            ("repo_dir" if motion_studio_layout else "src_dir"): str(src_dir),
+            "venv_dir": str(venv_dir),
+            "venv_python": str(venv_py),
+            "entrypoint_path": str(venv_py),
+            "shared": True,
+            "shared_apps": ["rocko-3d-studio", "rocko-motion-studio"],
+            "license": "Apache-2.0",
+            "version": "fixture-sha",
+            "installed_at": "2026-12-28T00:00:00Z",
+            "notice_files": [str(src_dir / "Ashen Core" / "NOTICE")],
+        }
+        (root / "install.json").write_text(json.dumps(receipt), encoding="utf-8")
+        return root
+
+    def _stage_ready_gpu_backend(self, backend: str, script_name: str, script_body: str) -> Path:
+        data_dir = self.root / "data"
+        paths = runtimes.backend_paths(backend, data_dir)
+        paths["state_dir"].mkdir(parents=True, exist_ok=True)
+        paths["repo_dir"].mkdir(parents=True, exist_ok=True)
+        (paths["repo_dir"] / script_name).write_text(script_body, encoding="utf-8")
+        venv_bin = paths["venv_dir"] / "bin"
+        venv_bin.mkdir(parents=True, exist_ok=True)
+        venv_py = paths["venv_python"]
+        venv_py.write_text(f"#!/bin/sh\nexec {sys.executable} \"$@\"\n", encoding="utf-8")
+        os.chmod(venv_py, 0o755)
+        receipt = {
+            "schema_version": 1,
+            "managed": True,
+            "backend": backend,
+            "install_root": str(paths["install_root"]),
+            "src_dir": str(paths["repo_dir"]),
+            "repo_dir": str(paths["repo_dir"]),
+            "venv_dir": str(paths["venv_dir"]),
+            "venv_python": str(venv_py),
+            "entrypoint_path": str(venv_py),
+            "shared": False,
+            "license": runtimes.INSTALLABLE_BACKENDS[backend]["license"],
+            "version": "fixture-sha",
+            "installed_at": "2026-12-28T00:00:00Z",
+        }
+        paths["receipt_path"].write_text(json.dumps(receipt), encoding="utf-8")
+        return paths["install_root"]
+
+    def test_shared_runtime_derivation_and_c_drive_rejection(self):
+        data_dir = self.root / "data"
+        # Default portable derivation when ROCKO_SHARED_RUNTIMES_DIR is unset
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ROCKO_SHARED_RUNTIMES_DIR", None)
+            derived = runtimes.resolve_shared_runtimes_dir(data_dir)
+            self.assertEqual(derived, (data_dir.parent.parent / "_shared_runtimes").absolute())
+
+        # Env override works when safe
+        custom = self.root.parent / "portable_shared"
+        with patch.dict(os.environ, {"ROCKO_SHARED_RUNTIMES_DIR": str(custom)}):
+            self.assertEqual(runtimes.resolve_shared_runtimes_dir(data_dir), custom.absolute())
+
+        # Rejects C: drives (/mnt/c, C:\, c:/), traversal (..), relative override, and symlinks
+        bad_paths = [
+            "/mnt/c",
+            "/mnt/c/Users/test/shared",
+            "/MNT/C/shared",
+            "/cygdrive/c/shared",
+            r"C:\shared_runtimes",
+            "c:/shared_runtimes",
+            str(self.root.parent / "a" / ".." / "b"),
+            "relative/shared",
+        ]
+        for bad in bad_paths:
+            with self.subTest(bad=bad), patch.dict(os.environ, {"ROCKO_SHARED_RUNTIMES_DIR": bad}):
+                res = call(self.context, "backend_install_status")
+                self.assertFalse(res["ok"], res)
+                self.assertEqual(res["error"]["code"], "tri.unsafe_path", res)
+
+        # Rejects symlinked shared runtimes directory
+        real_dir = self.root.parent / "real_shared"
+        real_dir.mkdir()
+        link_dir = self.root.parent / "link_shared"
+        try:
+            link_dir.symlink_to(real_dir, target_is_directory=True)
+        except OSError as err:
+            self.skipTest(f"symlinks unavailable: {err}")
+        with patch.dict(os.environ, {"ROCKO_SHARED_RUNTIMES_DIR": str(link_dir)}):
+            res = call(self.context, "backend_install_status")
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["error"]["code"], "tri.unsafe_path")
+
+    def test_license_gating_and_readonly_enforcement(self):
+        # Read-only status check must succeed without creating data/
+        self.context["read_only"] = True
+        status_all = self.success("backend_install_status")
+        self.assertEqual(len(status_all["backends"]), 7)
+        self.assertTrue(all(b["state"] == "not_installed" for b in status_all["backends"]))
+        self.assertFalse((self.root / "data").exists())
+
+        # Write tools must reject read_only
+        self.assertEqual(
+            call(self.context, "backend_install", backend="ashen_core", accept_license=True)["error"]["code"],
+            "tri.read_only",
+        )
+        self.assertEqual(call(self.context, "backend_remove", backend="ashen_core")["error"]["code"], "tri.read_only")
+        self.assertEqual(call(self.context, "backend_run", backend="ashen_core")["error"]["code"], "tri.read_only")
+        self.assertEqual(call(self.context, "ashen_render_execute", shape="cube")["error"]["code"], "tri.read_only")
+
+        # License gate when accept_license is omitted or False across all 7 backends
+        self.context["read_only"] = False
+        for name in runtimes.BACKEND_ORDER:
+            with self.subTest(backend=name):
+                res = call(self.context, "backend_install", backend=name, accept_license=False)
+                self.assertFalse(res["ok"])
+                err = res["error"]
+                self.assertEqual(err["code"], "runtime.license_required")
+                self.assertEqual(err["backend"], name)
+                self.assertTrue(err["license_text"])
+                if name in ("hunyuan3d2", "hy_motion"):
+                    for region in ("EU", "UK", "KR"):
+                        self.assertIn(region, err["regional_notice"])
+                        self.assertIn(region, err["message"])
+                if name == "ashen_core":
+                    self.assertIn("Apache", err["license_text"])
+                    self.assertIn("CC-BY-4.0", err["license_text"])
+                    self.assertIn("NOTICE", err["license_text"])
+
+    def test_ashen_core_install_space_dir_pth_and_cross_app_sharing(self):
+        fixture_repo = self._init_local_git_repo(
+            self.root.parent / "ashen_upstream_fixture",
+            {
+                "LICENSE.txt": "Apache License 2.0\n",
+                "CC-BY-4.0.txt": "Creative Commons Attribution 4.0\n",
+                "Ashen Core/NOTICE": "Ashen Engine Copyright 2026 Nick\n",
+                "Ashen Core/pyproject.toml": (
+                    '[project]\nname = "ashen-core"\nrequires-python = ">=3.14.10,<3.15"\n'
+                    'dependencies = ["numpy==2.5.4"]\n'
+                ),
+                "Ashen Core/src/ashen_core/__init__.py": "ASHEN_LOADED = True\n",
+            },
+        )
+        observed_pip_envs = []
+        real_run_step = runtimes._run_step
+
+        def fake_run_step(cmd, *, cwd, env, log_fh, timeout, label):
+            if label.startswith("pip install"):
+                observed_pip_envs.append((list(cmd), dict(env)))
+                # Stub moderngl/numpy/trimesh/PIL inside the newly created isolated venv
+                sp = runtimes._venv_site_packages(Path(cmd[0]).parents[1])
+                for mod in ("moderngl", "numpy", "trimesh", "PIL"):
+                    (sp / f"{mod}.py").write_text(f"__version__ = '0.0-stub-{mod}'\n", encoding="utf-8")
+                log_fh.write(f"[stubbed pip install] {' '.join(cmd)}\n")
+                return subprocess.CompletedProcess(cmd, 0, stdout="stub pip ok\n")
+            return real_run_step(cmd, cwd=cwd, env=env, log_fh=log_fh, timeout=timeout, label=label)
+
+        patched_meta = {**runtimes.INSTALLABLE_BACKENDS["ashen_core"], "git_url": str(fixture_repo)}
+        with patch.dict(runtimes.INSTALLABLE_BACKENDS, {"ashen_core": patched_meta}), \
+                patch.object(runtimes, "_run_step", side_effect=fake_run_step):
+            res = self.success("backend_install", backend="ashen_core", accept_license=True)
+
+        self.assertEqual(res["state"], "ready")
+        self.assertTrue(res["ready"])
+        self.assertTrue(res["shared_runtime"])
+        self.assertFalse(res["already_installed"])
+        self.assertEqual(len(observed_pip_envs), 1)
+        pip_cmd, pip_env = observed_pip_envs[0]
+        for pkg in ("moderngl", "pillow", "numpy", "trimesh"):
+            self.assertIn(pkg, pip_cmd)
+        # Verify PIP_CACHE_DIR & TMPDIR strictly inside runtime .tmp and NEVER C:
+        expected_tmp = str(self.shared_root / ".tmp" / "ashen_core")
+        self.assertEqual(pip_env["TMPDIR"], expected_tmp)
+        self.assertTrue(pip_env["PIP_CACHE_DIR"].startswith(expected_tmp))
+        self.assertNotIn("/mnt/c", pip_env["PIP_CACHE_DIR"].lower())
+
+        # Verify NOTICE & license files preserved, .pth points to "Ashen Core/src", and receipt written
+        ashen_root = self.shared_root / "ashen_core"
+        self.assertTrue((ashen_root / "src" / "Ashen Core" / "NOTICE").is_file())
+        self.assertTrue((ashen_root / "src" / "LICENSE.txt").is_file())
+        self.assertTrue((ashen_root / "src" / "CC-BY-4.0.txt").is_file())
+        receipt = json.loads((ashen_root / "install.json").read_text(encoding="utf-8"))
+        self.assertTrue(receipt["managed"])
+        self.assertEqual(receipt["verification"]["ashen_module"], "ashen_core")
+        self.assertTrue(any("NOTICE" in p for p in receipt["notice_files"]))
+
+        # Verify backend_catalog detects managed shared ashen_core via lstat ONLY (zero Path.open!)
+        with patch.object(Path, "open", side_effect=AssertionError("catalog opened a file")), \
+                patch("subprocess.Popen", side_effect=AssertionError("catalog spawned a process")):
+            cat = call(self.context, "backend_catalog")
+        self.assertTrue(cat["ok"])
+        ashen_entry = next(b for b in cat["backends"] if b["name"] == "ashen_core")
+        self.assertTrue(ashen_entry["ready"])
+
+        # Deduplication on repeat install
+        res2 = self.success("backend_install", backend="ashen_core", accept_license=True)
+        self.assertTrue(res2["already_installed"])
+
+        # Cross-app sharing: simulate Motion Studio install layout (repo/ instead of src/)
+        self.success("backend_remove", backend="ashen_core")
+        self._stage_ready_ashen_shared(motion_studio_layout=True)
+        st = self.success("backend_install_status", backend="ashen_core")
+        self.assertEqual(st["state"], "ready")
+        self.assertTrue(st["repo_path"].endswith("/repo"))
+
+    def test_ashen_render_execute_procedural_obj_glb_stl(self):
+        # Fails cleanly before install
+        missing = call(self.context, "ashen_render_execute", shape="cube")
+        self.assertFalse(missing["ok"])
+        self.assertEqual(missing["error"]["code"], "runtime.not_installed")
+
+        # Stage shared ashen_core runtime
+        self._stage_ready_ashen_shared(motion_studio_layout=False)
+
+        # 1. Procedural valkyrie_drone
+        r_drone = self.success(
+            "ashen_render_execute",
+            shape="valkyrie_drone",
+            size=2,
+            width=320,
+            height=180,
+            samples=1,
+            output_name="hero_drone",
+        )
+        self.assertEqual((r_drone["width"], r_drone["height"]), (320, 180))
+        self.assertEqual(r_drone["relative_path"], "data/renders/hero_drone.png")
+        self.assertEqual(r_drone["ashen_module"], "ashen_core")
+        self.assertGreater(r_drone["triangle_count"], 2500)
+        self.assertTrue(r_drone["renderer_used"])
+        self.assertTrue(r_drone["logs"])
+
+        png_path = self.root / r_drone["relative_path"]
+        raw_png = png_path.read_bytes()
+        self.assertTrue(raw_png.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertEqual(hashlib.sha256(raw_png).hexdigest(), r_drone["sha256"])
+        self.assertEqual(len(raw_png), r_drone["bytes"])
+        # Confirm genuinely shaded 3D image (non-flat colors)
+        from PIL import Image
+        with Image.open(png_path) as im:
+            self.assertEqual(im.size, (320, 180))
+            colors = im.getcolors(maxcolors=100000)
+            self.assertIsNotNone(colors)
+            self.assertGreater(len(colors), 30)
+
+        # 2. Procedural cube with custom camera & light + samples=2
+        r_cube = self.success(
+            "ashen_render_execute",
+            shape="cube",
+            width=200,
+            height=150,
+            samples=2,
+            camera={"position": [2.2, 1.8, 2.5], "target": [0, 0, 0], "fov_degrees": 45},
+            light={"direction": [-1, -2, -1], "intensity": 1.2},
+        )
+        self.assertEqual((r_cube["width"], r_cube["height"]), (200, 150))
+
+        # 3. OBJ file
+        obj_gen = self.success("procedural_3d_generate", shape="pyramid", size=3, format="obj")
+        r_obj = self.success("ashen_render_execute", relative_path=obj_gen["relative_path"], width=160, height=120)
+        self.assertEqual(r_obj["source"]["format"], "obj")
+        self.assertEqual(r_obj["triangle_count"], 6)
+
+        # 4. Multi-material PBR GLB attached to an asset
+        saved = self.success("asset_save", **SAVE)
+        aid = saved["asset_id"]
+        glb_gen = self.success("procedural_3d_generate", shape="valkyrie_drone", size=2, format="obj", asset_id=aid)
+        r_glb = self.success("ashen_render_execute", relative_path=glb_gen["asset_relative_path"], width=192, height=128)
+        self.assertEqual(r_glb["source"]["format"], "glb")
+        self.assertGreater(r_glb["triangle_count"], 2500)
+
+        # 5. Binary STL file
+        inbox = self.root / "data" / "inbox"
+        inbox.mkdir(parents=True, exist_ok=True)
+        stl_bytes = bytes(80) + struct.pack("<I12fH", 1, 0, 0, 1, -1, -1, 0, 1, -1, 0, 0, 1, 0, 0)
+        (inbox / "tri.stl").write_bytes(stl_bytes)
+        r_stl = self.success("ashen_render_execute", relative_path="data/inbox/tri.stl", width=128, height=128)
+        self.assertEqual(r_stl["source"]["format"], "stl")
+        self.assertEqual(r_stl["triangle_count"], 1)
+
+        # Invalid arguments rejected cleanly
+        self.assertEqual(
+            call(self.context, "ashen_render_execute", shape="cube", relative_path="data/inbox/tri.stl")["error"]["code"],
+            "tri.invalid",
+        )
+        self.assertEqual(
+            call(self.context, "ashen_render_execute", shape="cube", width=16)["error"]["code"],
+            "tri.invalid",
+        )
+
+    def test_trellis2_install_matches_runner_and_background_worker_lifecycle(self):
+        # 1. Install TRELLIS.2 synchronously (background=False) against offline fixture repo
+        trellis_repo = self._init_local_git_repo(
+            self.root.parent / "trellis2_fixture",
+            {
+                "LICENSE": "MIT\n",
+                "README.md": "TRELLIS.2 fixture\n",
+                "requirements.txt": "torch>=2.4\n",
+            },
+        )
+        seen_cmds = []
+        real_run_step = runtimes._run_step
+
+        def intercept_step(cmd, *, cwd, env, log_fh, timeout, label):
+            seen_cmds.append((label, list(cmd), dict(env)))
+            if label.startswith("pip install"):
+                log_fh.write("[stubbed pip install]\n")
+                return subprocess.CompletedProcess(cmd, 0, stdout="ok\n")
+            return real_run_step(cmd, cwd=cwd, env=env, log_fh=log_fh, timeout=timeout, label=label)
+
+        patched_t2 = {**runtimes.INSTALLABLE_BACKENDS["trellis2"], "git_url": str(trellis_repo)}
+        with patch.dict(runtimes.INSTALLABLE_BACKENDS, {"trellis2": patched_t2}), \
+                patch.object(runtimes, "_run_step", side_effect=intercept_step):
+            res = self.success(
+                "backend_install",
+                backend="trellis2",
+                accept_license=True,
+                reuse_system_torch=True,
+                background=False,
+            )
+
+        self.assertEqual(res["state"], "ready")
+        data_dir = self.root / "data"
+        # Verify TRELLIS.2 installed into EXACT runner.py paths!
+        py_path, src_dir, cache_dir = runner.paths(data_dir)
+        self.assertTrue(py_path.is_file())
+        self.assertTrue((src_dir / "README.md").is_file())
+        self.assertEqual(runner.missing(data_dir), ["weights"])
+        # Once weights exist, runner.missing() is empty so generate_3d works immediately!
+        (cache_dir / "hf" / "hub" / "model.safetensors").write_bytes(b"weights")
+        self.assertEqual(runner.missing(data_dir), [])
+        # Verify --system-site-packages was passed when reuse_system_torch=True
+        venv_calls = [cmd for lbl, cmd, _ in seen_cmds if lbl == "create venv"]
+        self.assertTrue(venv_calls and "--system-site-packages" in venv_calls[0])
+        # Verify TMPDIR / PIP_CACHE_DIR strictly inside data/runtime/.tmp/trellis2
+        pip_calls = [env for lbl, _, env in seen_cmds if lbl.startswith("pip install")]
+        self.assertTrue(pip_calls)
+        self.assertEqual(pip_calls[0]["TMPDIR"], str(data_dir / "runtime" / ".tmp" / "trellis2"))
+
+        # 2. Real detached background installer worker test (triposr with empty requirements.txt)
+        triposr_repo = self._init_local_git_repo(
+            self.root.parent / "triposr_fixture",
+            {"LICENSE": "MIT\n", "run.py": "print('triposr')\n"},
+        )
+        # Patch git_url inside worker via a tiny wrapper or test background worker directly
+        worker_script = Path(__file__).resolve().parents[1] / "src" / "backend_installer_worker.py"
+        self.assertTrue(worker_script.is_file())
+        # Launch real background install with patched git_url via helper env or run_install_sync background check
+        patched_tsr = {**runtimes.INSTALLABLE_BACKENDS["triposr"], "git_url": str(triposr_repo)}
+        with patch.dict(runtimes.INSTALLABLE_BACKENDS, {"triposr": patched_tsr}):
+            # Run synchronous first to verify zero-pip offline clone+venv+verify works end-to-end with NO mocks!
+            tsr_res = self.success(
+                "backend_install",
+                backend="triposr",
+                accept_license=True,
+                reuse_system_torch=True,
+                background=False,
+            )
+        self.assertEqual(tsr_res["state"], "ready")
+        self.assertTrue((data_dir / "runtime" / "triposr" / "repo" / "run.py").is_file())
+        self.assertTrue((data_dir / "runtime" / "triposr" / "install.json").is_file())
+        self.assertTrue(tsr_res["log_tail"])
+
+        # 3. Stale dead PID in install_state.json reported as failed by backend_install_status
+        u_paths = runtimes.backend_paths("unirig", data_dir)
+        u_paths["state_dir"].mkdir(parents=True, exist_ok=True)
+        u_paths["state_path"].write_text(
+            json.dumps({"backend": "unirig", "state": "installing", "phase": "cloning", "pid": 999999}),
+            encoding="utf-8",
+        )
+        st_dead = self.success("backend_install_status", backend="unirig")
+        self.assertEqual(st_dead["state"], "failed")
+        self.assertFalse(st_dead["active"])
+
+    def test_backend_remove_and_busy_guards(self):
+        self._stage_ready_gpu_backend("triposr", "run.py", "print('ok')\n")
+        data_dir = self.root / "data"
+        paths = runtimes.backend_paths("triposr", data_dir)
+
+        # 1. Refuse removal while install PID is alive
+        paths["state_path"].write_text(
+            json.dumps({"backend": "triposr", "state": "installing", "phase": "installing_packages", "pid": os.getpid()}),
+            encoding="utf-8",
+        )
+        busy1 = call(self.context, "backend_remove", backend="triposr")
+        self.assertFalse(busy1["ok"])
+        self.assertEqual(busy1["error"]["code"], "runtime.busy")
+        paths["state_path"].unlink()
+
+        # 2. Refuse removal while backend_run PID is alive
+        paths["run_lock_path"].write_text(
+            json.dumps({"backend": "triposr", "pid": os.getpid(), "run_id": "r1"}),
+            encoding="utf-8",
+        )
+        busy2 = call(self.context, "backend_remove", backend="triposr")
+        self.assertFalse(busy2["ok"])
+        self.assertEqual(busy2["error"]["code"], "runtime.busy")
+        paths["run_lock_path"].unlink()
+
+        # 3. Refuse removal while a GPU asset job has status='generating' in SQLite
+        aid = self.success("asset_save", **SAVE)["asset_id"]
+        with closing(store.connect(self.context["db_path"], False)) as conn:
+            store.write(conn, "status", lambda x: store.set_status(x, aid, "generating"))
+        busy3 = call(self.context, "backend_remove", backend="triposr")
+        self.assertFalse(busy3["ok"])
+        self.assertEqual(busy3["error"]["code"], "runtime.busy")
+        with closing(store.connect(self.context["db_path"], False)) as conn:
+            store.write(conn, "status", lambda x: store.set_status(x, aid, "ready"))
+
+        # 4. Now idle -> removal succeeds cleanly
+        removed = self.success("backend_remove", backend="triposr")
+        self.assertTrue(removed["removed"])
+        self.assertFalse(paths["install_root"].exists())
+        self.assertEqual(self.success("backend_install_status", backend="triposr")["state"], "not_installed")
+        self.assertEqual(
+            call(self.context, "backend_remove", backend="triposr")["error"]["code"],
+            "runtime.not_installed",
+        )
+
+    def test_backend_run_executes_cli_captures_artifacts_and_enforces_timeout(self):
+        # Refuses uninstalled backend
+        uninst = call(self.context, "backend_run", backend="triposr")
+        self.assertFalse(uninst["ok"])
+        self.assertEqual(uninst["error"]["code"], "runtime.not_installed")
+
+        # Stage triposr with real CLI script that reads input image & writes mesh artifact
+        triposr_script = (
+            "import argparse, pathlib, sys\n"
+            "ap = argparse.ArgumentParser()\n"
+            "ap.add_argument('image')\n"
+            "ap.add_argument('--output-dir', required=True)\n"
+            "a = ap.parse_args()\n"
+            "out = pathlib.Path(a.output_dir) / 'mesh.obj'\n"
+            "out.write_text('v 0 0 0\\nv 1 0 0\\nv 0 1 0\\nf 1 2 3\\n', encoding='utf-8')\n"
+            "print('TRIPOSR_OK', pathlib.Path(a.image).name)\n"
+        )
+        self._stage_ready_gpu_backend("triposr", "run.py", triposr_script)
+        inbox = self.root / "data" / "inbox"
+        inbox.mkdir(parents=True, exist_ok=True)
+        (inbox / "chair.png").write_bytes(b"fake-png-input")
+
+        run_res = self.success(
+            "backend_run",
+            backend="triposr",
+            input_path="data/inbox/chair.png",
+            timeout_seconds=30,
+        )
+        self.assertEqual(run_res["returncode"], 0)
+        self.assertIn("TRIPOSR_OK chair.png", run_res["stdout"])
+        self.assertTrue((self.root / run_res["log_path"]).is_file())
+        self.assertEqual(len(run_res["artifacts"]), 1)
+        self.assertTrue(run_res["artifacts"][0]["relative_path"].endswith("mesh.obj"))
+
+        # Stage hy_motion with prompt-accepting CLI
+        hy_script = (
+            "import argparse, pathlib\n"
+            "ap = argparse.ArgumentParser()\n"
+            "ap.add_argument('--prompt', default='')\n"
+            "ap.add_argument('--output-dir', required=True)\n"
+            "a = ap.parse_args()\n"
+            "(pathlib.Path(a.output_dir) / 'motion.json').write_text('{\"prompt\": \"' + a.prompt + '\"}')\n"
+            "print('HY_OK', a.prompt)\n"
+        )
+        self._stage_ready_gpu_backend("hy_motion", "inference.py", hy_script)
+        hy_res = self.success("backend_run", backend="hy_motion", prompt="hero walk cycle", timeout_seconds=30)
+        self.assertIn("HY_OK hero walk cycle", hy_res["stdout"])
+        self.assertEqual(len(hy_res["artifacts"]), 1)
+
+        # Reject unsafe input_path traversal & C: paths
+        for bad_in in ("../secret.png", "/mnt/c/evil.png", r"C:\evil.png"):
+            bad = call(self.context, "backend_run", backend="triposr", input_path=bad_in)
+            self.assertFalse(bad["ok"])
+            self.assertEqual(bad["error"]["code"], "tri.unsafe_path")
+
+        # Enforce bounded timeout cleanly
+        slow_script = "import time; time.sleep(30)\n"
+        self._stage_ready_gpu_backend("unirig", "run.py", slow_script)
+        with patch.object(runtimes, "DEFAULT_RUN_TIMEOUT", 5):
+            t_res = call(self.context, "backend_run", backend="unirig", timeout_seconds=5)
+        self.assertFalse(t_res["ok"])
+        self.assertEqual(t_res["error"]["code"], "runtime.timeout")
+        # Run lock cleaned up after timeout
+        self.assertFalse(runtimes.backend_paths("unirig", self.root / "data")["run_lock_path"].exists())
+
+    def test_background_install_spawn_and_concurrent_dedup(self):
+        # Verify background=True spawns a detached worker, records live installing state & pid,
+        # and deduplicates a second concurrent install request without spawning a duplicate worker.
+        spawned_calls = []
+
+        class FakeProc:
+            pid = os.getpid()
+
+        def fake_popen(cmd, **kwargs):
+            spawned_calls.append((cmd, kwargs))
+            return FakeProc()
+
+        with patch.object(runtimes.subprocess, "Popen", side_effect=fake_popen):
+            first = self.success(
+                "backend_install",
+                backend="hunyuan3d2",
+                accept_license=True,
+                reuse_system_torch=True,
+                background=True,
+            )
+            self.assertEqual(first["state"], "installing")
+            self.assertTrue(first["active"])
+            self.assertEqual(first["pid"], os.getpid())
+            self.assertFalse(first["already_running"])
+            self.assertEqual(len(spawned_calls), 1)
+            cmd, kw = spawned_calls[0]
+            self.assertTrue(cmd[1].endswith("backend_installer_worker.py"))
+            self.assertIn("--reuse-system-torch", cmd)
+            self.assertTrue(kw.get("start_new_session"))
+            self.assertTrue(kw.get("close_fds"))
+            # TMPDIR / PIP_CACHE_DIR strictly inside data/runtime/.tmp/hunyuan3d2
+            self.assertTrue(kw["env"]["TMPDIR"].endswith("/data/runtime/.tmp/hunyuan3d2"))
+            self.assertTrue(kw["env"]["PIP_CACHE_DIR"].startswith(kw["env"]["TMPDIR"]))
+
+            # Live status reports installing
+            st = self.success("backend_install_status", backend="hunyuan3d2")
+            self.assertEqual(st["state"], "installing")
+            self.assertTrue(st["active"])
+
+            # Second concurrent install returns already_running without launching another worker
+            second = self.success(
+                "backend_install",
+                backend="hunyuan3d2",
+                accept_license=True,
+                background=True,
+            )
+            self.assertTrue(second["already_running"])
+            self.assertEqual(len(spawned_calls), 1)

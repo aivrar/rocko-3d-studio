@@ -5,10 +5,9 @@ import threading
 from pathlib import Path
 
 STEPS = [
-    "1. Create the venv inside this app folder: python3.12 -m venv data/runtime/venv",
-    "2. Place the pinned upstream microsoft/TRELLIS.2 source at data/runtime/src",
-    "3. With your approval, install CUDA PyTorch and TRELLIS.2 requirements into that venv (outside Rocko's 300 s pip step)",
-    "4. Copy model weights into data/runtime/cache/hf/hub (this app never downloads weights; HF_HUB_OFFLINE=1)",
+    "1. Recommended: click Install on TRELLIS.2 in '3D Backends & 1-Click Install' (or call backend_install with backend='trellis2' and accept_license=true) to clone microsoft/TRELLIS.2 into data/runtime/src and build data/runtime/venv.",
+    "2. Manual alternative: create the venv inside this app folder (python3 -m venv data/runtime/venv) and place microsoft/TRELLIS.2 at data/runtime/src.",
+    "3. Copy or stage model weights into data/runtime/cache/hf/hub (generate_3d runs offline with HF_HUB_OFFLINE=1).",
 ]
 
 

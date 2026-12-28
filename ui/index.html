@@ -55,6 +55,86 @@
       color: #7dd3fc;
       background: rgba(56, 189, 248, 0.10);
     }
+    .pill-warn {
+      border-color: rgba(251, 191, 36, 0.42);
+      color: #fcd34d;
+      background: rgba(251, 191, 36, 0.10);
+    }
+    .pill-danger {
+      border-color: rgba(248, 113, 113, 0.42);
+      color: #fca5a5;
+      background: rgba(248, 113, 113, 0.10);
+    }
+
+    /* 3D Backends & 1-Click Install drawer cards */
+    .backend-card {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      background: var(--bg-inset);
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .backend-card.is-ready { border-color: rgba(52, 211, 153, 0.35); }
+    .backend-card.is-installing { border-color: rgba(56, 189, 248, 0.48); }
+    .backend-card.is-failed { border-color: rgba(248, 113, 113, 0.42); }
+    .backend-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .backend-title {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-weight: 700;
+      font-size: 13px;
+    }
+    .backend-meta {
+      font-size: 11.5px;
+      color: var(--muted);
+      line-height: 1.4;
+    }
+    .backend-regional {
+      font-size: 11px;
+      color: #fcd34d;
+      background: rgba(251, 191, 36, 0.09);
+      border: 1px solid rgba(251, 191, 36, 0.28);
+      border-radius: 6px;
+      padding: 5px 8px;
+    }
+    .backend-check {
+      display: flex;
+      align-items: flex-start;
+      gap: 7px;
+      font-size: 11.5px;
+      color: var(--text);
+      cursor: pointer;
+    }
+    .backend-check input { margin-top: 2px; flex-shrink: 0; }
+    .backend-path {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      color: var(--muted);
+      overflow-wrap: anywhere;
+    }
+    .backend-log {
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      max-height: 150px;
+      overflow: auto;
+      background: rgba(0, 0, 0, 0.35);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 8px;
+      font-family: var(--mono);
+      font-size: 10.5px;
+      color: #cbd5e1;
+      margin: 0;
+    }
 
     /* Sidebar asset library */
     .sidebar { gap: 10px; min-width: 0; }
@@ -372,11 +452,12 @@
         <span class="brand-mark" aria-hidden="true">3D</span>
         <span>Rocko 3D Studio</span>
       </div>
-      <span class="pill pill-accent">PBR ASSET FACTORY</span>
-      <span id="rt-pill" class="pill">Checking TRELLIS.2…</span>
+      <span class="pill pill-accent">PBR ASSET FACTORY · v0.4.0</span>
+      <span id="rt-pill" class="pill">Checking 3D Backends…</span>
       <span class="spacer"></span>
+      <button id="btn-ashen-quick" class="btn" type="button">Render with Ashen Core</button>
       <button id="btn-refresh" class="btn" type="button">Refresh</button>
-      <button id="btn-runtime" class="btn" type="button">TRELLIS.2 Setup</button>
+      <button id="btn-runtime" class="btn btn-primary" type="button">3D Backends &amp; Install</button>
     </header>
     <div id="banner" class="notice" hidden></div>
 
@@ -459,9 +540,48 @@
 
         <section class="factory">
           <div class="factory-head">
-            <span class="section-title">Asset Factory · 0.3.1 Pipelines</span>
-            <span class="pill">17 Backends · Offline Safe</span>
+            <span class="section-title">Asset Factory · 0.4.0 Live Pipelines</span>
+            <span class="pill">7 1-Click Backends · Shared Ashen Core</span>
           </div>
+          <details open><summary>Ashen Core Offscreen 3D Render (live execution)</summary>
+            <form id="ashen-render-form" class="row" data-tool="ashen_render_execute">
+              <label>Source
+                <select id="ashen-source-mode" name="source_mode">
+                  <option value="selected">Selected asset GLB (fallback: Hero Drone)</option>
+                  <option value="valkyrie_drone">Procedural · valkyrie_drone</option>
+                  <option value="cube">Procedural · cube</option>
+                  <option value="pyramid">Procedural · pyramid</option>
+                  <option value="path">Custom mesh path (.obj/.glb/.stl)</option>
+                </select>
+              </label>
+              <label>Mesh path <input id="ashen-mesh-path" name="relative_path" placeholder="data/procedural/... or data/inbox/..."></label>
+              <label>W <input name="width" type="number" min="64" max="4096" value="1280" style="width:76px"></label>
+              <label>H <input name="height" type="number" min="64" max="4096" value="720" style="width:76px"></label>
+              <label>Samples <input name="samples" type="number" min="1" max="16" value="1" style="width:58px"></label>
+              <button class="btn btn-primary" type="submit">Render with Ashen Core</button>
+            </form>
+            <pre id="ashen-render-out" aria-live="polite"></pre>
+          </details>
+          <details><summary>Run Installed 3D Backend (live venv CLI)</summary>
+            <form class="row" data-tool="backend_run">
+              <label>Backend
+                <select name="backend">
+                  <option value="ashen_core">ashen_core</option>
+                  <option value="trellis2">trellis2</option>
+                  <option value="triposr">triposr</option>
+                  <option value="unirig">unirig</option>
+                  <option value="hunyuan3d2">hunyuan3d2</option>
+                  <option value="hy_motion">hy_motion</option>
+                  <option value="nerfstudio">nerfstudio</option>
+                </select>
+              </label>
+              <label>Input path <input name="input_path" placeholder="data/inbox/image.png or mesh.glb"></label>
+              <label>Prompt <input name="prompt" placeholder="Optional prompt (Hunyuan3D-2 / HY-Motion)"></label>
+              <label>Timeout (s) <input name="timeout_seconds" type="number" min="5" max="3600" value="300" style="width:76px"></label>
+              <button class="btn" type="submit">Run Backend</button>
+            </form>
+            <pre aria-live="polite"></pre>
+          </details>
           <details><summary>Procedural mesh generator</summary>
             <form class="row" data-tool="procedural_3d_generate">
               <label>Engine <select name="backend"><option value="stdlib">CPU · write file</option><option value="sand3d">sand3d · plan</option><option value="img2threejs">img2threejs · plan</option></select></label>
@@ -509,9 +629,16 @@
 
     <aside id="drawer-rt" class="drawer" hidden>
       <div class="row" style="justify-content:space-between">
-        <strong>microsoft/TRELLIS.2 Isolated Runtime</strong>
-        <button id="close-rt" class="btn" type="button">Close</button>
+        <div>
+          <strong>3D Backends &amp; 1-Click Install</strong>
+          <div id="rt-shared-path" class="backend-path">Portable shared runtime: resolving…</div>
+        </div>
+        <div class="row">
+          <button id="btn-rt-refresh" class="btn btn-xs" type="button">Refresh</button>
+          <button id="close-rt" class="btn btn-xs" type="button">Close</button>
+        </div>
       </div>
+      <div id="rt-action-notice" class="notice" style="margin:0" hidden></div>
       <div id="rt-box" class="stack"></div>
     </aside>
   </div>

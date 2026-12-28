@@ -145,6 +145,17 @@ html, body {
   border-color: #7dd3fc;
 }
 
+.btn-danger {
+  border-color: rgba(248, 113, 113, 0.42);
+  color: #fca5a5;
+  background: rgba(248, 113, 113, 0.08);
+}
+
+.btn-danger:hover:not(:disabled) {
+  border-color: var(--danger);
+  background: rgba(248, 113, 113, 0.16);
+}
+
 .btn-xs {
   min-height: 26px;
   min-width: 26px;
@@ -189,7 +200,7 @@ html, body {
   top: 0;
   right: 0;
   bottom: 0;
-  width: min(380px, 44vw);
+  width: min(560px, 58vw);
   z-index: 30;
   display: flex;
   flex-direction: column;
