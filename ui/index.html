@@ -6,42 +6,390 @@
   <title>Rocko 3D Studio</title>
   <link rel="stylesheet" href="shell.css">
   <style>
-    .grid { display: grid; grid-template-columns: 330px minmax(0,1fr); gap: var(--gap); padding: var(--pad); flex: 1 1 auto; min-height: 0; overflow: auto; }
-    body[data-mode="compact"] .grid, body[data-mode="short"] .grid { grid-template-columns: 1fr; }
+    .grid {
+      display: grid;
+      grid-template-columns: 276px minmax(0, 1fr);
+      gap: 12px;
+      padding: 12px;
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow: auto;
+      align-items: start;
+    }
+    body[data-mode="short"] .grid {
+      grid-template-columns: 248px minmax(0, 1fr);
+      gap: 8px;
+      padding: 8px;
+    }
+    body[data-mode="compact"] .grid {
+      grid-template-columns: 1fr;
+    }
+    body[data-mode="compact"] .stage-panel {
+      order: -1;
+    }
+    @media (max-width: 759px) {
+      .grid { grid-template-columns: 1fr; }
+      .stage-panel { order: -1; }
+    }
     .stack { display: flex; flex-direction: column; gap: 10px; min-height: 0; }
-    .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-    .pill { font-size: 11px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); }
-    .item { border: 1px solid var(--border); border-radius: var(--radius); padding: 8px; display: flex; justify-content: space-between; align-items: center; cursor: pointer; }
-    .item.selected { border-color: var(--accent); }
-    .viewport { width: 100%; height: 360px; background: #0c0f14; border: 1px solid var(--border); border-radius: var(--radius); cursor: grab; display: block; }
+    .row { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+    .pill {
+      font-size: 11px;
+      font-weight: 500;
+      padding: 3px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: rgba(255, 255, 255, 0.03);
+      color: var(--muted);
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+    .pill-ready {
+      border-color: rgba(52, 211, 153, 0.35);
+      color: #6ee7b7;
+      background: rgba(52, 211, 153, 0.08);
+    }
+    .pill-accent {
+      border-color: rgba(56, 189, 248, 0.38);
+      color: #7dd3fc;
+      background: rgba(56, 189, 248, 0.10);
+    }
+
+    /* Sidebar asset library */
+    .sidebar { gap: 10px; min-width: 0; }
+    .section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .section-title {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+    .asset-list { gap: 5px; max-height: 196px; overflow: auto; }
+    body[data-mode="short"] .asset-list { max-height: 148px; }
+    .item {
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 7px 9px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+      background: var(--bg-inset);
+      transition: border-color 120ms ease, background-color 120ms ease;
+    }
+    .item:hover { border-color: var(--border-strong); background: var(--panel-elev); }
+    .item.selected {
+      border-color: var(--accent);
+      background: rgba(56, 189, 248, 0.09);
+      box-shadow: inset 2px 0 0 var(--accent);
+    }
+    .item-name {
+      font-size: 12.5px;
+      font-weight: 600;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+    }
+    .divider { border: 0; border-top: 1px solid var(--border); width: 100%; margin: 2px 0; }
+    .issues-box .notice { margin: 0; }
+
+    /* Hero 3D Studio Viewport */
+    .stage-panel {
+      padding: 0;
+      overflow: hidden;
+      background: var(--panel);
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+    .viewport-shell {
+      position: relative;
+      width: 100%;
+      height: clamp(540px, 68vh, 720px);
+      min-height: 540px;
+      background: #070a10;
+      border-bottom: 1px solid var(--border);
+      overflow: hidden;
+      user-select: none;
+    }
+    body[data-mode="short"] .viewport-shell {
+      height: max(368px, calc(100vh - 64px));
+      min-height: 368px;
+    }
+    .viewport {
+      width: 100%;
+      height: 100%;
+      display: block;
+      cursor: grab;
+    }
     .viewport:active { cursor: grabbing; }
-    .grid { align-items: start; }
-    .factory { min-width: 0; }
-    .factory details { border-top: 1px solid var(--border); padding: 10px 0; }
-    .factory summary { cursor: pointer; font-weight: 600; margin-bottom: 8px; }
-    .factory pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 260px; overflow: auto; }
+
+    /* Floating Studio HUD */
+    .hud-layer {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      padding: 10px 12px;
+    }
+    .hud-top, .hud-bottom {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 8px;
+    }
+    .hud-top { flex-wrap: nowrap; }
+    .hud-bottom { align-items: flex-end; flex-wrap: nowrap; }
+    @media (max-width: 980px) {
+      .hud-top { flex-wrap: wrap; }
+    }
+    .hud-block {
+      pointer-events: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      min-width: 0;
+    }
+    .hud-title-card {
+      background: var(--hud-bg);
+      border: 1px solid var(--hud-border);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      border-radius: 8px;
+      padding: 6px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      max-width: 390px;
+    }
+    .hud-title-row {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+    }
+    #vp-label {
+      font-size: 13px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .mat-swatches {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .mat-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 10px;
+      color: var(--muted);
+      font-family: var(--mono);
+    }
+    .mat-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      border: 1px solid rgba(255, 255, 255, 0.28);
+      display: inline-block;
+    }
+    .mat-dot.emissive {
+      box-shadow: 0 0 7px #2ee6ff;
+    }
+
+    /* Segmented mode bar */
+    .hud-controls {
+      pointer-events: auto;
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 5px;
+      flex-shrink: 0;
+    }
+    .hud-sub-row {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+    }
+    .seg-group {
+      display: inline-flex;
+      padding: 2px;
+      gap: 2px;
+      border-radius: 7px;
+      background: var(--hud-bg);
+      border: 1px solid var(--hud-border);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+    }
+    .seg-btn {
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      font: 600 11px/1 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      padding: 5px 9px;
+      border-radius: 5px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background-color 120ms ease, color 120ms ease;
+    }
+    .seg-btn:hover { color: var(--text); background: rgba(255, 255, 255, 0.06); }
+    .seg-btn.active {
+      background: rgba(56, 189, 248, 0.22);
+      color: #e0f6ff;
+      box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.45);
+    }
+    [data-theme="light"] .seg-btn.active {
+      background: rgba(2, 132, 199, 0.16);
+      color: #0369a1;
+    }
+
+    /* Telemetry HUD bottom-left */
+    .telemetry-bar {
+      pointer-events: auto;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      background: var(--hud-bg);
+      border: 1px solid var(--hud-border);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      border-radius: 8px;
+      padding: 6px 11px;
+      font-family: var(--mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .tel-item { display: inline-flex; align-items: baseline; gap: 4px; }
+    .tel-k { font-size: 9.5px; letter-spacing: 0.06em; text-transform: uppercase; opacity: 0.72; }
+    .tel-v { color: var(--text); font-weight: 600; }
+    .tel-sep { opacity: 0.25; }
+    #mesh-stats { display: inline-flex; align-items: center; gap: 8px; border: 0; background: none; padding: 0; font-size: 11px; }
+
+    /* Bottom-right gizmo & orbit hint */
+    .hud-right-bottom {
+      pointer-events: none;
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 5px;
+    }
+    .axis-gizmo {
+      width: 68px;
+      height: 68px;
+      display: block;
+    }
+    .orbit-hint {
+      font-size: 10.5px;
+      color: rgba(148, 163, 184, 0.72);
+      font-family: var(--mono);
+      background: var(--hud-bg);
+      border: 1px solid var(--hud-border);
+      padding: 3px 8px;
+      border-radius: 6px;
+      backdrop-filter: blur(8px);
+    }
+
+    /* Compact Asset Factory below Hero Viewport */
+    .factory {
+      padding: 12px 14px;
+      min-width: 0;
+    }
+    .factory-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 6px;
+    }
+    .factory details {
+      border-top: 1px solid var(--border);
+      padding: 8px 0;
+    }
+    .factory summary {
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 12.5px;
+      color: var(--text);
+      margin-bottom: 6px;
+    }
+    .factory label {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .factory input, .factory select {
+      min-height: 30px;
+      padding: 4px 8px;
+      background: var(--bg-inset);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font: 12px/1.3 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+    .factory pre {
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      max-height: 220px;
+      overflow: auto;
+      background: var(--bg-inset);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: #cbd5e1;
+      margin: 6px 0 0;
+    }
+    .factory pre:empty { display: none; }
   </style>
 </head>
 <body>
   <div class="app">
     <div id="shell-status" class="notice" hidden></div>
     <header class="bar">
-      <strong>Rocko 3D Studio</strong>
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">3D</span>
+        <span>Rocko 3D Studio</span>
+      </div>
+      <span class="pill pill-accent">PBR ASSET FACTORY</span>
       <span id="rt-pill" class="pill">Checking TRELLIS.2…</span>
+      <span class="spacer"></span>
       <button id="btn-refresh" class="btn" type="button">Refresh</button>
       <button id="btn-runtime" class="btn" type="button">TRELLIS.2 Setup</button>
     </header>
     <div id="banner" class="notice" hidden></div>
 
     <main class="grid">
-      <section class="panel stack">
-        <div class="row" style="justify-content:space-between">
-          <strong>3D Assets</strong>
-          <button id="btn-new" class="btn" type="button">+ New</button>
+      <section class="panel stack sidebar">
+        <div class="section-head">
+          <span class="section-title">3D Asset Library</span>
+          <button id="btn-new" class="btn btn-xs" type="button">+ New</button>
         </div>
-        <div id="asset-list" class="stack"></div>
-        <hr style="border:0;border-top:1px solid var(--border);width:100%">
-        <label class="field">Asset Name <input id="a-name" class="field" placeholder="e.g. Sci-Fi Crate"></label>
+        <div id="asset-list" class="stack asset-list"></div>
+        <hr class="divider">
+        <span class="section-title">Asset Inspector</span>
+        <label class="field">Asset Name <input id="a-name" class="field" placeholder="e.g. Valkyrie Recon Drone"></label>
         <label class="field">Source Image CAS Ref (sha256:…) <input id="a-img" class="field" placeholder="Optional sha256:... in data/inbox/"></label>
         <div class="row">
           <label class="field grow">Seed <input id="a-seed" class="field" type="number" min="0" value="42"></label>
@@ -54,37 +402,77 @@
           <label class="field grow">Target Faces <input id="a-faces" class="field" type="number" min="1000" max="500000" value="50000"></label>
         </div>
         <div class="row">
-          <button id="btn-save" class="btn btn-primary" type="button">Save Asset</button>
+          <button id="btn-save" class="btn btn-primary grow" type="button">Save Asset</button>
           <button id="btn-preflight" class="btn" type="button">Preflight</button>
           <button id="btn-export" class="btn" type="button">Export GLB</button>
         </div>
-        <div id="issues" class="stack"></div>
+        <div id="issues" class="stack issues-box"></div>
       </section>
 
-      <section class="panel stack">
-        <div class="row" style="justify-content:space-between">
-          <strong id="vp-label">Interactive 3D Preview (Drag to Orbit)</strong>
-          <div class="row">
-            <button id="btn-spin" class="btn" type="button">Spin: On</button>
-            <button id="btn-load-mesh" class="btn" type="button">Load Preview Mesh</button>
+      <section class="panel stage-panel">
+        <div class="viewport-shell">
+          <canvas id="viewport" class="viewport" width="960" height="560"></canvas>
+
+          <div class="hud-layer">
+            <div class="hud-top">
+              <div class="hud-block">
+                <div class="hud-title-card">
+                  <div class="hud-title-row">
+                    <strong id="vp-label">Studio Turntable Viewport</strong>
+                    <span id="vp-badge" class="pill pill-ready">PBR READY</span>
+                  </div>
+                  <div id="hud-materials" class="mat-swatches"></div>
+                </div>
+              </div>
+
+              <div class="hud-controls">
+                <div class="seg-group" role="group" aria-label="Viewport shading mode">
+                  <button class="seg-btn active" type="button" data-render-mode="pbr">Studio PBR</button>
+                  <button class="seg-btn" type="button" data-render-mode="shaded_rim">Shaded + Rim</button>
+                  <button class="seg-btn" type="button" data-render-mode="wireframe">Wireframe</button>
+                  <button class="seg-btn" type="button" data-render-mode="normals">Normals</button>
+                </div>
+                <div class="hud-sub-row">
+                  <button id="btn-wire-overlay" class="btn btn-xs btn-hud" type="button">Wire: Off</button>
+                  <button id="btn-grid" class="btn btn-xs btn-hud active" type="button">Grid: On</button>
+                  <button id="btn-spin" class="btn btn-xs btn-hud active" type="button">Spin: On</button>
+                  <button class="btn btn-xs btn-hud" type="button" data-cam-preset="hero">3/4</button>
+                  <button class="btn btn-xs btn-hud" type="button" data-cam-preset="front">Front</button>
+                  <button class="btn btn-xs btn-hud" type="button" data-cam-preset="side">Side</button>
+                  <button class="btn btn-xs btn-hud" type="button" data-cam-preset="top">Top</button>
+                  <button id="btn-load-mesh" class="btn btn-xs btn-hud" type="button">Reload</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="hud-bottom">
+              <div class="telemetry-bar">
+                <span id="mesh-stats" class="pill">Initializing Studio Viewport…</span>
+              </div>
+              <div class="hud-right-bottom">
+                <canvas id="axis-gizmo" class="axis-gizmo" width="68" height="68"></canvas>
+                <div class="orbit-hint">Drag: Orbit · Scroll: Zoom · Shift+Drag: Pan</div>
+              </div>
+            </div>
           </div>
         </div>
-        <canvas id="viewport" class="viewport" width="640" height="360"></canvas>
-        <div class="row">
-          <span id="mesh-stats" class="pill">Demo Octahedron (generate_3d produces GLB + PBR preview mesh)</span>
-        </div>
-        <section class="factory"><strong>Asset factory · 0.2.0</strong>
-          <details><summary>Procedural mesh</summary>
+
+        <section class="factory">
+          <div class="factory-head">
+            <span class="section-title">Asset Factory · 0.3.1 Pipelines</span>
+            <span class="pill">17 Backends · Offline Safe</span>
+          </div>
+          <details><summary>Procedural mesh generator</summary>
             <form class="row" data-tool="procedural_3d_generate">
               <label>Engine <select name="backend"><option value="stdlib">CPU · write file</option><option value="sand3d">sand3d · plan</option><option value="img2threejs">img2threejs · plan</option></select></label>
-              <label>Shape <select name="shape"><option>cube</option><option>pyramid</option></select></label>
-              <label>Size <input name="size" type="number" required min="1" max="1000" value="1"></label>
+              <label>Shape <select name="shape"><option value="valkyrie_drone" selected>valkyrie_drone (Hero Drone)</option><option value="cube">cube</option><option value="pyramid">pyramid</option></select></label>
+              <label>Size <input name="size" type="number" required min="1" max="1000" value="2"></label>
               <label>Output <select name="format"><option>obj</option><option>gltf</option></select></label>
               <button class="btn" type="submit">Create or plan</button>
             </form>
             <pre aria-live="polite"></pre>
           </details>
-          <details><summary>Mesh inspection & repair</summary>
+          <details><summary>Mesh inspection &amp; repair</summary>
             <form class="row" data-tool="mesh_repair">
               <label>OBJ or STL <input id="repair-path" name="relative_path" required placeholder="data/inbox/model.stl"></label>
               <label>Faces <input name="target_faces" type="number" min="1" max="500000" required value="50000"></label>

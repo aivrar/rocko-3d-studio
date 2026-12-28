@@ -1,4 +1,5 @@
 import { connect } from './bridge.js';
+import { MATERIAL_PALETTE, StudioViewport3D } from './viewport3d.js';
 
 const APP_ID = 'rocko-3d-studio';
 const $ = (id) => document.getElementById(id);
@@ -6,20 +7,21 @@ const $ = (id) => document.getElementById(id);
 let host = null;
 let assets = [];
 let selected = null;
-let yaw = 0.6;
-let pitch = 0.4;
-let spinning = true;
-let dragging = false;
-let lastX = 0;
-let lastY = 0;
+let loadedAssetId = null;
+let loadingPreview = false;
 
-// Default demo octahedron mesh (replaced when a generated TRELLIS.2 mesh is loaded)
-let meshPositions = new Float32Array([
-  0, 1, 0,  1, 0, 0,  0, 0, 1,  -1, 0, 0,  0, 0, -1,  0, -1, 0,
+// Clean fallback faceted crystal prism shown briefly before live asset loads
+const FALLBACK_POSITIONS = new Float32Array([
+  0, 0.72, 0,
+  0.52, 0.16, 0.52,  -0.52, 0.16, 0.52,  -0.52, 0.16, -0.52,  0.52, 0.16, -0.52,
+  0.52, -0.16, 0.52, -0.52, -0.16, 0.52, -0.52, -0.16, -0.52, 0.52, -0.16, -0.52,
+  0, -0.72, 0,
 ]);
-let meshIndices = new Uint32Array([
-  0, 1, 2,  0, 2, 3,  0, 3, 4,  0, 4, 1,
-  5, 2, 1,  5, 3, 2,  5, 4, 3,  5, 1, 4,
+const FALLBACK_INDICES = new Uint32Array([
+  0, 2, 1,  0, 3, 2,  0, 4, 3,  0, 1, 4,
+  1, 2, 6,  1, 6, 5,  2, 3, 7,  2, 7, 6,
+  3, 4, 8,  3, 8, 7,  4, 1, 5,  4, 5, 8,
+  9, 5, 6,  9, 6, 7,  9, 7, 8,  9, 8, 5,
 ]);
 
 function banner(msg, danger = false) {
@@ -39,91 +41,142 @@ async function api(tool, payload = {}) {
   return res;
 }
 
-function drawMesh() {
-  const cv = $('viewport');
-  const ctx = cv.getContext('2d');
-  const w = cv.width;
-  const h = cv.height;
-  ctx.fillStyle = '#0c0f14';
-  ctx.fillRect(0, 0, w, h);
+function updateMaterialSwatches(usedIds) {
+  const box = $('hud-materials');
+  if (!box) return;
+  box.replaceChildren();
+  const list = usedIds && usedIds.length
+    ? usedIds.map((id) => MATERIAL_PALETTE[id]).filter(Boolean)
+    : [{ name: 'Studio Sculpt Alloy', hex: '#aeb9c8', id: -1 }];
 
-  const cy = Math.cos(yaw), sy = Math.sin(yaw);
-  const cp = Math.cos(pitch), sp = Math.sin(pitch);
-  const scale = Math.min(w, h) * 0.34;
-  const cx = w / 2, cy2 = h / 2;
-
-  const projected = [];
-  for (let i = 0; i < meshPositions.length; i += 3) {
-    const x = meshPositions[i], y = meshPositions[i + 1], z = meshPositions[i + 2];
-    const x1 = x * cy - z * sy;
-    const z1 = x * sy + z * cy;
-    const y2 = y * cp - z1 * sp;
-    const z2 = y * sp + z1 * cp + 3.2;
-    const persp = 2.6 / Math.max(0.4, z2);
-    projected.push([cx + x1 * scale * persp, cy2 - y2 * scale * persp, z2]);
-  }
-
-  ctx.strokeStyle = '#60a5fa';
-  ctx.fillStyle = 'rgba(96, 165, 250, 0.14)';
-  ctx.lineWidth = 1.25;
-
-  const tris = [];
-  for (let i = 0; i < meshIndices.length; i += 3) {
-    const a = projected[meshIndices[i]];
-    const b = projected[meshIndices[i + 1]];
-    const c = projected[meshIndices[i + 2]];
-    if (!a || !b || !c) continue;
-    tris.push({ a, b, c, z: (a[2] + b[2] + c[2]) / 3 });
-  }
-  tris.sort((u, v) => v.z - u.z);
-  for (const t of tris) {
-    ctx.beginPath();
-    ctx.moveTo(t.a[0], t.a[1]);
-    ctx.lineTo(t.b[0], t.b[1]);
-    ctx.lineTo(t.c[0], t.c[1]);
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
+  for (const m of list) {
+    const chip = document.createElement('span');
+    chip.className = 'mat-chip';
+    const dot = document.createElement('span');
+    dot.className = 'mat-dot' + (m.id === 4 ? ' emissive' : '');
+    dot.style.background = m.hex;
+    const lbl = document.createElement('span');
+    lbl.textContent = m.name;
+    chip.append(dot, lbl);
+    box.appendChild(chip);
   }
 }
 
-function animate() {
-  if (spinning && !dragging) yaw += 0.01;
-  drawMesh();
-  requestAnimationFrame(animate);
+function updateTelemetry(stats) {
+  const el = $('mesh-stats');
+  if (!el) return;
+  const tris = (stats.triangleCount || 0).toLocaleString();
+  const verts = (stats.vertexCount || 0).toLocaleString();
+  const mats = stats.materialCount || 1;
+  const fps = stats.fps || 60;
+  const eng = stats.renderer || 'WebGL2 PBR';
+  el.replaceChildren();
+
+  const items = [
+    ['TRIS', tris],
+    ['VERTS', verts],
+    ['MATS', String(mats)],
+    ['ENGINE', eng],
+    ['FPS', String(fps)],
+  ];
+  items.forEach(([k, v], i) => {
+    if (i > 0) {
+      const sep = document.createElement('span');
+      sep.className = 'tel-sep';
+      sep.textContent = '·';
+      el.appendChild(sep);
+    }
+    const wrap = document.createElement('span');
+    wrap.className = 'tel-item';
+    const ke = document.createElement('span');
+    ke.className = 'tel-k';
+    ke.textContent = k;
+    const ve = document.createElement('span');
+    ve.className = 'tel-v';
+    ve.textContent = v;
+    wrap.append(ke, ve);
+    el.appendChild(wrap);
+  });
+
+  updateMaterialSwatches(stats.usedMaterialIds);
 }
 
-async function loadPreviewMesh() {
-  if (!selected) return banner('Select an asset first.', true);
+const viewport = new StudioViewport3D($('viewport'), $('axis-gizmo'), {
+  onStats: updateTelemetry,
+});
+viewport.setMesh(FALLBACK_POSITIONS, FALLBACK_INDICES, null, { resetCamera: true });
+
+async function fetchMeshPart(assetId, part) {
+  const chunks = [];
+  let off = 0;
+  let total = 0;
+  let vCount = 0;
+  let tCount = 0;
+  while (true) {
+    const r = await api('mesh_preview', { asset_id: assetId, part, offset: off });
+    if (r.base64) {
+      const bin = atob(r.base64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+      chunks.push(bytes);
+      total += bytes.length;
+    }
+    off = r.next_offset;
+    vCount = r.vertex_count || vCount;
+    tCount = r.triangle_count || tCount;
+    if (r.done) break;
+  }
+  const merged = new Uint8Array(total);
+  let p = 0;
+  for (const ch of chunks) {
+    merged.set(ch, p);
+    p += ch.length;
+  }
+  return { buf: merged.buffer, bytes: merged, vCount, tCount };
+}
+
+async function loadPreviewMesh({ silent = false, resetCamera = false } = {}) {
+  if (!selected) {
+    if (!silent) banner('Select an asset first.', true);
+    return;
+  }
+  if (loadingPreview) return;
+  const targetAsset = selected;
+  loadingPreview = true;
+  const badge = $('vp-badge');
+  if (badge) badge.textContent = 'LOADING…';
   try {
-    const fetchPart = async (part) => {
-      const chunks = [];
-      let off = 0;
-      let total = 0;
-      let vCount = 0, tCount = 0;
-      while (true) {
-        const r = await api('mesh_preview', { asset_id: selected.id, part, offset: off });
-        const bytes = Uint8Array.from(atob(r.base64), (c) => c.charCodeAt(0));
-        chunks.push(bytes);
-        total += bytes.length;
-        off = r.next_offset;
-        vCount = r.vertex_count || vCount;
-        tCount = r.triangle_count || tCount;
-        if (r.done) break;
+    const pos = await fetchMeshPart(targetAsset.id, 'positions');
+    const idx = await fetchMeshPart(targetAsset.id, 'indices');
+    let matBytes = null;
+    try {
+      const mats = await fetchMeshPart(targetAsset.id, 'materials');
+      if (mats.bytes.length === idx.tCount) {
+        matBytes = mats.bytes;
       }
-      const merged = new Uint8Array(total);
-      let p = 0;
-      for (const ch of chunks) { merged.set(ch, p); p += ch.length; }
-      return { buf: merged.buffer, vCount, tCount };
-    };
-    const pos = await fetchPart('positions');
-    const idx = await fetchPart('indices');
-    meshPositions = new Float32Array(pos.buf);
-    meshIndices = new Uint32Array(idx.buf);
-    $('mesh-stats').textContent = `${selected.name}: ${pos.vCount} verts · ${idx.tCount} tris`;
-    banner(`Loaded preview mesh for ${selected.name}.`);
+    } catch {
+      matBytes = null;
+    }
+    const positions = new Float32Array(pos.buf);
+    const indices = new Uint32Array(idx.buf);
+    viewport.setMesh(positions, indices, matBytes, { resetCamera });
+    loadedAssetId = targetAsset.id;
+    $('vp-label').textContent = targetAsset.name;
+    if (badge) {
+      badge.textContent = matBytes ? 'MULTI-PBR · READY' : 'STUDIO · READY';
+      badge.className = 'pill pill-ready';
+    }
+    if (!silent) {
+      banner(`Loaded preview mesh for ${targetAsset.name} (${pos.vCount.toLocaleString()} verts · ${idx.tCount.toLocaleString()} tris).`);
+    }
   } catch (e) {
-    banner(e.message, true);
+    if (badge) {
+      badge.textContent = targetAsset.status?.toUpperCase() || 'DRAFT';
+      badge.className = 'pill';
+    }
+    if (!silent) banner(e.message, true);
+  } finally {
+    loadingPreview = false;
   }
 }
 
@@ -132,7 +185,23 @@ async function refresh() {
   assets = aR.assets || [];
   $('rt-pill').textContent = rtR.ready ? 'TRELLIS.2: Ready' : `TRELLIS.2: Optional (${(rtR.missing || []).length} missing)`;
   renderRt(rtR);
+
+  // Preserve current selection or auto-select the top showcase/ready asset
+  if (selected) {
+    const updated = assets.find((a) => a.id === selected.id);
+    if (updated) selected = updated;
+  }
+  if (!selected && assets.length > 0) {
+    selected = assets.find((a) => a.status === 'ready') || assets[0];
+    $('a-name').value = selected.name;
+    $('a-img').value = selected.image_ref || '';
+    $('vp-label').textContent = selected.name;
+  }
   renderAssets();
+
+  if (selected && selected.status === 'ready' && loadedAssetId !== selected.id) {
+    await loadPreviewMesh({ silent: true, resetCamera: true });
+  }
 }
 
 function renderRt(rt) {
@@ -166,6 +235,7 @@ function renderAssets() {
   if (!assets.length) {
     const d = document.createElement('div');
     d.style.color = 'var(--muted)';
+    d.style.fontSize = '12px';
     d.textContent = 'No 3D assets yet. Create one below.';
     box.appendChild(d);
     return;
@@ -174,38 +244,84 @@ function renderAssets() {
     const row = document.createElement('div');
     row.className = 'item' + (selected?.id === a.id ? ' selected' : '');
     const l = document.createElement('div');
+    l.className = 'item-name';
     l.textContent = a.name;
+    l.title = a.name;
     const b = document.createElement('span');
-    b.className = 'pill';
+    b.className = 'pill' + (a.status === 'ready' ? ' pill-ready' : '');
     b.textContent = `${a.status} · r${a.revision}`;
     row.append(l, b);
     row.addEventListener('click', () => {
       selected = a;
       $('a-name').value = a.name;
       $('a-img').value = a.image_ref || '';
+      $('vp-label').textContent = a.name;
       renderAssets();
+      if (a.status === 'ready') {
+        loadPreviewMesh({ silent: true, resetCamera: true });
+      } else {
+        const badge = $('vp-badge');
+        if (badge) {
+          badge.textContent = (a.status || 'draft').toUpperCase();
+          badge.className = 'pill';
+        }
+      }
     });
     box.appendChild(row);
   }
 }
 
-const cv = $('viewport');
-cv.addEventListener('pointerdown', (e) => { dragging = true; lastX = e.clientX; lastY = e.clientY; });
-window.addEventListener('pointerup', () => { dragging = false; });
-window.addEventListener('pointermove', (e) => {
-  if (!dragging) return;
-  yaw += (e.clientX - lastX) * 0.01;
-  pitch = Math.max(-1.4, Math.min(1.4, pitch + (e.clientY - lastY) * 0.01));
-  lastX = e.clientX;
-  lastY = e.clientY;
+/* =========================================================================
+ * Viewport Mode & Studio Controls
+ * ========================================================================= */
+
+const modeButtons = document.querySelectorAll('[data-render-mode]');
+for (const btn of modeButtons) {
+  btn.addEventListener('click', () => {
+    const mode = btn.dataset.renderMode;
+    viewport.setMode(mode);
+    for (const b of modeButtons) b.classList.toggle('active', b === btn);
+  });
+}
+
+for (const btn of document.querySelectorAll('[data-cam-preset]')) {
+  btn.addEventListener('click', () => {
+    viewport.setViewPreset(btn.dataset.camPreset);
+  });
+}
+
+$('btn-wire-overlay').addEventListener('click', () => {
+  const next = !viewport.wireOverlay;
+  viewport.setWireOverlay(next);
+  $('btn-wire-overlay').textContent = `Wire: ${next ? 'On' : 'Off'}`;
+  $('btn-wire-overlay').classList.toggle('active', next);
 });
 
-$('btn-spin').addEventListener('click', () => { spinning = !spinning; $('btn-spin').textContent = `Spin: ${spinning ? 'On' : 'Off'}`; });
-$('btn-load-mesh').addEventListener('click', loadPreviewMesh);
+$('btn-grid').addEventListener('click', () => {
+  const next = !viewport.showGrid;
+  viewport.setShowGrid(next);
+  $('btn-grid').textContent = `Grid: ${next ? 'On' : 'Off'}`;
+  $('btn-grid').classList.toggle('active', next);
+});
+
+$('btn-spin').addEventListener('click', () => {
+  const next = !viewport.spinning;
+  viewport.setSpinning(next);
+  $('btn-spin').textContent = `Spin: ${next ? 'On' : 'Off'}`;
+  $('btn-spin').classList.toggle('active', next);
+});
+
+$('btn-load-mesh').addEventListener('click', () => loadPreviewMesh({ silent: false, resetCamera: true }));
 $('btn-refresh').addEventListener('click', () => refresh().catch((e) => banner(e.message, true)));
 $('btn-runtime').addEventListener('click', () => { $('drawer-rt').hidden = false; });
 $('close-rt').addEventListener('click', () => { $('drawer-rt').hidden = true; });
-$('btn-new').addEventListener('click', () => { selected = null; $('a-name').value = ''; $('a-img').value = ''; renderAssets(); });
+$('btn-new').addEventListener('click', () => {
+  selected = null;
+  $('a-name').value = '';
+  $('a-img').value = '';
+  renderAssets();
+});
+
 $('btn-save').addEventListener('click', async () => {
   try {
     const payload = {
@@ -228,6 +344,7 @@ $('btn-save').addEventListener('click', async () => {
     banner(e.message, true);
   }
 });
+
 $('btn-preflight').addEventListener('click', async () => {
   if (!selected) return banner('Select an asset first.', true);
   try {
@@ -245,24 +362,24 @@ $('btn-preflight').addEventListener('click', async () => {
     banner(e.message, true);
   }
 });
+
 $('btn-export').addEventListener('click', async () => {
   if (!selected) return banner('Select an asset first.', true);
   try {
     const r = await api('asset_export', { asset_id: selected.id });
-    banner(`Verified GLB: ${r.relative_path} (${r.bytes} bytes, sha256:${r.sha256.slice(0, 12)}…)`);
+    banner(`Verified GLB: ${r.relative_path} (${r.bytes.toLocaleString()} bytes, sha256:${r.sha256.slice(0, 12)}…)`);
   } catch (e) {
     banner(e.message, true);
   }
 });
 
-requestAnimationFrame(animate);
 host = connect(APP_ID, {
   onInit: () => refresh().catch((e) => banner(e.message, true)),
   onState: () => refresh().catch(() => {}),
 });
 
 for (const form of document.querySelectorAll('.factory form')) {
-  form.addEventListener('submit', async event => {
+  form.addEventListener('submit', async (event) => {
     event.preventDefault();
     const output = form.nextElementSibling;
     const button = form.querySelector('button');
@@ -286,7 +403,7 @@ for (const form of document.querySelectorAll('.factory form')) {
         $('repair-path').value = result.relative_path;
       }
       output.textContent = tool === 'backend_catalog'
-        ? result.backends.map(pack => pack.name + ' · ' + pack.role + ' · ' +
+        ? result.backends.map((pack) => pack.name + ' · ' + pack.role + ' · ' +
             (pack.ready ? 'Files present' : 'Missing ' + pack.missing.join(', '))).join('\n')
         : JSON.stringify(result, null, 2);
     } catch (error) {

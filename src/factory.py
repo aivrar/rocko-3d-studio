@@ -14,6 +14,7 @@ from contextlib import closing
 from pathlib import Path
 
 import runner
+import showcase_mesh
 import store
 from store import Fail
 
@@ -123,6 +124,9 @@ def rig_job(a, ctx, exported):
 
 
 def primitive(shape, size):
+    if shape == "valkyrie_drone":
+        points, faces, _ = showcase_mesh.build_valkyrie_drone(size)
+        return points, faces
     r = size / 2
     ring = [(-r, -r, -r), (r, -r, -r), (r, -r, r), (-r, -r, r)]
     points = ring + ([(0, r, 0)] if shape == "pyramid" else [(x, r, z) for x, _, z in ring])
@@ -136,6 +140,13 @@ def primitive(shape, size):
     if shape == "cube":
         faces.extend([(4, 6, 5), (4, 7, 6)])
     return points, faces
+
+
+def procedural_mesh(shape, size):
+    if shape == "valkyrie_drone":
+        return showcase_mesh.build_valkyrie_drone(size)
+    points, faces = primitive(shape, size)
+    return points, faces, None
 
 
 def encode_mesh(points, faces, fmt):
@@ -166,39 +177,107 @@ def preview_buffers(points, faces):
     return positions, indices
 
 
-def encode_glb(points, faces):
-    positions, indices = preview_buffers(points, faces)
-    bin_body = positions + indices
-    bin_pad = (-len(bin_body)) % 4
-    bin_chunk = bin_body + (b"\x00" * bin_pad)
-    doc = {
-        "asset": {"version": "2.0", "generator": "rocko-3d-studio"},
-        "scene": 0,
-        "scenes": [{"nodes": [0]}],
-        "nodes": [{"mesh": 0}],
-        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]}],
-        "buffers": [{"byteLength": len(bin_body)}],
-        "bufferViews": [
-            {"buffer": 0, "byteOffset": 0, "byteLength": len(positions), "target": 34962},
-            {"buffer": 0, "byteOffset": len(positions), "byteLength": len(indices), "target": 34963},
-        ],
-        "accessors": [
+def encode_glb(points, faces, face_materials=None):
+    if face_materials is None:
+        positions, indices = preview_buffers(points, faces)
+        bin_body = positions + indices
+        bin_pad = (-len(bin_body)) % 4
+        bin_chunk = bin_body + (b"\x00" * bin_pad)
+        doc = {
+            "asset": {"version": "2.0", "generator": "rocko-3d-studio"},
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": [{"mesh": 0}],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]}],
+            "buffers": [{"byteLength": len(bin_body)}],
+            "bufferViews": [
+                {"buffer": 0, "byteOffset": 0, "byteLength": len(positions), "target": 34962},
+                {"buffer": 0, "byteOffset": len(positions), "byteLength": len(indices), "target": 34963},
+            ],
+            "accessors": [
+                {
+                    "bufferView": 0,
+                    "componentType": 5126,
+                    "type": "VEC3",
+                    "count": len(points),
+                    "min": [float(v) for v in map(min, zip(*points))],
+                    "max": [float(v) for v in map(max, zip(*points))],
+                },
+                {
+                    "bufferView": 1,
+                    "componentType": 5125,
+                    "type": "SCALAR",
+                    "count": len(faces) * 3,
+                },
+            ],
+        }
+    else:
+        # Multi-material PBR GLB with split-crease smooth vertex normals
+        pos_list, nrm_list, tri_list = showcase_mesh.compute_split_normals(points, faces, crease_deg=42.0)
+        pos_bytes = b"".join(struct.pack("<3f", *p) for p in pos_list)
+        nrm_bytes = b"".join(struct.pack("<3f", *n) for n in nrm_list)
+        buffer_views = [
+            {"buffer": 0, "byteOffset": 0, "byteLength": len(pos_bytes), "target": 34962},
+            {"buffer": 0, "byteOffset": len(pos_bytes), "byteLength": len(nrm_bytes), "target": 34962},
+        ]
+        accessors = [
             {
                 "bufferView": 0,
                 "componentType": 5126,
                 "type": "VEC3",
-                "count": len(points),
-                "min": [float(v) for v in map(min, zip(*points))],
-                "max": [float(v) for v in map(max, zip(*points))],
+                "count": len(pos_list),
+                "min": [float(v) for v in map(min, zip(*pos_list))],
+                "max": [float(v) for v in map(max, zip(*pos_list))],
             },
             {
                 "bufferView": 1,
-                "componentType": 5125,
-                "type": "SCALAR",
-                "count": len(faces) * 3,
+                "componentType": 5126,
+                "type": "VEC3",
+                "count": len(nrm_list),
             },
-        ],
-    }
+        ]
+        bin_parts = [pos_bytes, nrm_bytes]
+        offset = len(pos_bytes) + len(nrm_bytes)
+        groups = {}
+        for tri, mid in zip(tri_list, face_materials):
+            groups.setdefault(int(mid), []).append(tri)
+        primitives = []
+        for mid in sorted(groups):
+            gtris = groups[mid]
+            ibytes = b"".join(struct.pack("<3I", *t) for t in gtris)
+            bv_idx = len(buffer_views)
+            acc_idx = len(accessors)
+            buffer_views.append({"buffer": 0, "byteOffset": offset, "byteLength": len(ibytes), "target": 34963})
+            accessors.append({"bufferView": bv_idx, "componentType": 5125, "type": "SCALAR", "count": len(gtris) * 3})
+            bin_parts.append(ibytes)
+            offset += len(ibytes)
+            primitives.append({"attributes": {"POSITION": 0, "NORMAL": 1}, "indices": acc_idx, "material": mid})
+        materials = [
+            {
+                "name": m["name"],
+                "pbrMetallicRoughness": {
+                    "baseColorFactor": m["baseColorFactor"],
+                    "metallicFactor": m["metallicFactor"],
+                    "roughnessFactor": m["roughnessFactor"],
+                },
+                "emissiveFactor": m["emissiveFactor"],
+            }
+            for m in showcase_mesh.MATERIAL_PALETTE
+        ]
+        bin_body = b"".join(bin_parts)
+        bin_pad = (-len(bin_body)) % 4
+        bin_chunk = bin_body + (b"\x00" * bin_pad)
+        doc = {
+            "asset": {"version": "2.0", "generator": "rocko-3d-studio"},
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": [{"name": "ValkyrieReconDrone", "mesh": 0}],
+            "meshes": [{"name": "ValkyrieReconDroneMesh", "primitives": primitives}],
+            "materials": materials,
+            "buffers": [{"byteLength": len(bin_body)}],
+            "bufferViews": buffer_views,
+            "accessors": accessors,
+        }
     json_body = json.dumps(doc, separators=(",", ":")).encode("utf-8")
     json_pad = (-len(json_body)) % 4
     json_chunk = json_body + (b" " * json_pad)
@@ -214,7 +293,7 @@ def encode_glb(points, faces):
 
 def procedural_3d_generate(a, ctx):
     backend = choice(a, "backend", ("stdlib", "sand3d", "img2threejs"))
-    shape = choice(a, "shape", ("cube", "pyramid"))
+    shape = choice(a, "shape", ("cube", "pyramid", "valkyrie_drone"))
     size = limit(a, "size", 1, 1000)
     fmt = choice(a, "format", ("obj", "gltf"))
     aid = a.get("asset_id")
@@ -239,7 +318,7 @@ def procedural_3d_generate(a, ctx):
     require(folder.resolve().parent == data.resolve() and data.resolve().parent == data.parent.resolve()
             and folder.resolve().drive.lower() != "c:" and not folder.is_symlink() and not data.is_symlink(),
             "Unsafe output directory")
-    points, faces = primitive(shape, size)
+    points, faces, face_materials = procedural_mesh(shape, size)
     payload = encode_mesh(points, faces, fmt)
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / (uuid.uuid4().hex + "." + fmt)
@@ -253,10 +332,18 @@ def procedural_3d_generate(a, ctx):
         require(not data.is_symlink() and not assets_dir.is_symlink() and not adir.is_symlink()
                 and adir.resolve().parent.parent == data.resolve()
                 and adir.resolve().drive.lower() != "c:", "Unsafe asset directory")
-        glb_bytes = encode_glb(points, faces)
+        glb_bytes = encode_glb(points, faces, face_materials=face_materials)
         positions, indices = preview_buffers(points, faces)
-        meta_bytes = json.dumps({"source": "procedural", "shape": shape, "size": size,
-                                 "vertex_count": len(points), "triangle_count": len(faces)}).encode("utf-8")
+        meta_obj = {
+            "source": "procedural",
+            "shape": shape,
+            "size": size,
+            "vertex_count": len(points),
+            "triangle_count": len(faces),
+        }
+        if face_materials is not None:
+            meta_obj["materials"] = showcase_mesh.MATERIAL_PALETTE
+        meta_bytes = json.dumps(meta_obj).encode("utf-8")
         work = adir / (".work-" + uuid.uuid4().hex[:8])
         work.mkdir(parents=True, exist_ok=True)
         try:
@@ -264,7 +351,13 @@ def procedural_3d_generate(a, ctx):
             (work / "positions.f32").write_bytes(positions)
             (work / "indices.u32").write_bytes(indices)
             (work / "meta.json").write_bytes(meta_bytes)
-            for fname in ("model.glb", "positions.f32", "indices.u32", "meta.json"):
+            fnames = ["model.glb", "positions.f32", "indices.u32", "meta.json"]
+            if face_materials is not None:
+                (work / "materials.u8").write_bytes(bytes(face_materials))
+                fnames.append("materials.u8")
+            elif (adir / "materials.u8").is_file():
+                (adir / "materials.u8").unlink()
+            for fname in fnames:
                 os.replace(work / fname, adir / fname)
         finally:
             shutil.rmtree(work, ignore_errors=True)

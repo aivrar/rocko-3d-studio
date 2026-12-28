@@ -161,14 +161,20 @@ def generate_3d(a, ctx):
 
 def mesh_preview(a, ctx):
     aid, part, off = _aid(a), a.get("part"), _int(a, "offset", 0, 2**40)
-    names = {"positions": "positions.f32", "indices": "indices.u32"}
+    names = {"positions": "positions.f32", "indices": "indices.u32", "materials": "materials.u8"}
     if not isinstance(part, str) or part not in names:
-        raise Fail("tri.invalid", "part must be positions or indices")
+        raise Fail("tri.invalid", "part must be positions, indices, or materials")
     d = _data(ctx)[1] / "assets" / aid
     ps, ix = d / names["positions"], d / names["indices"]
     if not ps.is_file() or not ix.is_file():
         raise Fail("tri.no_preview", "No preview mesh; generate the asset first")
+    v_count, t_count = ps.stat().st_size // 12, ix.stat().st_size // 12
     p = d / names[part]
+    if part == "materials" and not p.is_file():
+        if off > 0:
+            raise Fail("tri.invalid", "offset is past the end of the file")
+        return {"base64": "", "next_offset": 0, "done": True,
+                "vertex_count": v_count, "triangle_count": t_count}
     size = p.stat().st_size
     if off > size:
         raise Fail("tri.invalid", "offset is past the end of the file")
@@ -177,7 +183,7 @@ def mesh_preview(a, ctx):
         chunk = f.read(CHUNK)
     nxt = off + len(chunk)
     return {"base64": base64.b64encode(chunk).decode("ascii"), "next_offset": nxt, "done": nxt >= size,
-            "vertex_count": ps.stat().st_size // 12, "triangle_count": ix.stat().st_size // 12}
+            "vertex_count": v_count, "triangle_count": t_count}
 
 
 def asset_export(a, ctx):

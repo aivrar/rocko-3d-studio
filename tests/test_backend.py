@@ -166,7 +166,7 @@ class BackendTests(unittest.TestCase):
 
     def test_manifest_object_schemas_are_strict(self):
         manifest = json.loads((Path(__file__).parents[1] / "rocko-app.json").read_text())
-        self.assertEqual(manifest["version"], "0.3.1")
+        self.assertEqual(manifest["version"], "0.3.2")
         self.assertCountEqual([tool["name"] for tool in manifest["tools"]], main.TOOLS.keys())
 
         def check(schema):
@@ -408,3 +408,45 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(len(base64.b64decode(idx["base64"])), 12 * 12)
         rig = self.success("rig_plan", asset_id=aid, skeleton="generic")
         self.assertEqual(rig["sha256"], gen["asset_sha256"])
+        mats = self.success("mesh_preview", asset_id=aid, part="materials", offset=0)
+        self.assertEqual(mats["base64"], "")
+        self.assertTrue(mats["done"])
+
+    def test_valkyrie_drone_showcase_mesh_and_pbr_glb(self):
+        saved = self.success("asset_save", name="Valkyrie MK-IV Recon Drone", image_ref="", seed=42,
+                             steps=12, texture_size=2048, target_faces=50000)
+        aid = saved["asset_id"]
+        gen = self.success("procedural_3d_generate", shape="valkyrie_drone", size=2, format="obj", asset_id=aid)
+        self.assertGreaterEqual(gen["triangle_count"], 2500)
+        self.assertLessEqual(gen["triangle_count"], 8000)
+        report = self.success("mesh_repair", relative_path=gen["relative_path"])
+        self.assertTrue(report["watertight"])
+        self.assertTrue(report["winding_consistent"])
+        self.assertEqual(report["degenerate_faces"], 0)
+        self.assertEqual(report["boundary_edges"], 0)
+        self.assertEqual(report["nonmanifold_edges"], 0)
+
+        # Verify multi-material PBR GLB header & embedded glTF JSON
+        glb_bytes = (self.root / gen["asset_relative_path"]).read_bytes()
+        self.assertTrue(glb_bytes.startswith(b"glTF"))
+        json_len = struct.unpack_from("<I", glb_bytes, 12)[0]
+        doc = json.loads(glb_bytes[20:20 + json_len].decode("utf-8"))
+        self.assertEqual(len(doc["materials"]), 5)
+        self.assertEqual(len(doc["meshes"][0]["primitives"]), 5)
+        for prim in doc["meshes"][0]["primitives"]:
+            self.assertIn("NORMAL", prim["attributes"])
+            self.assertIn("POSITION", prim["attributes"])
+
+        # Verify streamed materials.u8 matches triangle_count
+        mat_bytes, off = b"", 0
+        while True:
+            r = self.success("mesh_preview", asset_id=aid, part="materials", offset=off)
+            mat_bytes += base64.b64decode(r["base64"])
+            off = r["next_offset"]
+            if r["done"]:
+                break
+        self.assertEqual(len(mat_bytes), gen["triangle_count"])
+        self.assertEqual(set(mat_bytes), {0, 1, 2, 3, 4})
+
+        exported = self.success("asset_export", asset_id=aid)
+        self.assertEqual(exported["sha256"], gen["asset_sha256"])
