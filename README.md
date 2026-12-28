@@ -19,23 +19,27 @@
     <a href="https://agentrocko.com/"><strong>Website</strong></a> ·
     <a href="https://agentrocko.com/manual/"><strong>User Manual</strong></a> ·
     <a href="https://github.com/aivrar/rocko-3d-studio/wiki"><strong>App Wiki</strong></a> ·
-    <a href="https://github.com/aivrar/rocko-3d-studio/releases"><strong>Releases (<code>v0.4.0</code>)</strong></a> ·
+    <a href="https://github.com/aivrar/rocko-3d-studio/releases"><strong>Releases (<code>v0.4.1</code>)</strong></a> ·
     <a href="https://agentrocko.com/projects/#rocko-apps"><strong>All 11 Rocko Apps</strong></a>
   </p>
 </div>
 
 ---
 
+## What's New in `v0.4.1`
+
+- **1-Click RaySynapse WebGPU Model Viewer (`raysynapse_viewer`, MIT):** Downloads the prebuilt ~2.4 MB `raysynapse-*-web.zip` from [`georgevibing/raysynapse`](https://github.com/georgevibing/raysynapse) (SHA-256 verified against upstream `SHA256SUMS.txt`) into shared `_shared_runtimes/raysynapse/viewer/`, right beside Game Studio's `_shared_runtimes/raysynapse/sdk/` with zero overlap or duplication. Click **Stage in RaySynapse Viewer** (or call `backend_run(backend="raysynapse_viewer")`) to stage your GLB asset alongside a zero-Node `serve.py` loopback launcher for real-time WebGPU studio PBR inspection.
+
 ## What's New in `v0.4.0`
 
-- **Real 1-Click Backend Install & Live Execution (7 Backends):** Adds `backend_install`, `backend_install_status`, `backend_remove`, `backend_run`, and `ashen_render_execute` (18 agent tools total) plus a live **"3D Backends & 1-Click Install"** UI panel with license confirmation, regional notices, live install log streaming, and **Render with Ashen Core** button.
+- **Real 1-Click Backend Install & Live Execution (8 Backends in `v0.4.1`):** Adds `backend_install`, `backend_install_status`, `backend_remove`, `backend_run`, and `ashen_render_execute` (18 agent tools total) plus a live **"3D Backends & 1-Click Install"** UI panel with license confirmation, regional notices, live install log streaming, **Render with Ashen Core**, and **Stage in RaySynapse Viewer** buttons.
 - **Portable Shared `ashen_core` Runtime:** Installs `nkieswetter/ashen-engine` (`Apache-2.0` code + `CC-BY-4.0` sample art, preserving `Ashen Core/NOTICE` and license files) into `$ROCKO_SHARED_RUNTIMES_DIR/ashen_core` (default `<apps_root>/_shared_runtimes/ashen_core`) so **Rocko 3D Studio** and **Rocko Motion Studio** automatically share one installation!
 - **Real Offscreen 3D Shaded Renders (`ashen_render_execute`):** Loads `.obj`/`.glb`/`.stl` or procedural meshes (`cube`, `pyramid`, `valkyrie_drone`), renders a real shaded 3D PNG into `data/renders/` via `ashen_core` + `moderngl` offscreen EGL/headless context (with clean Z-buffered/Pillow shaded fallback only if headless GL fails, reporting exact `renderer_used`, dimensions, SHA-256, and logs).
 - **1-Click GPU 3D Backends:** Bounded background installers with `--system-site-packages` PyTorch reuse and isolated `.tmp` caches (never C: or `/mnt/c`) for **TRELLIS.2** (installs directly into `data/runtime/{src,venv}` for immediate `generate_3d` readiness), **TripoSR**, **UniRig**, **Hunyuan3D-2** *(Tencent Community regional opt-in; excludes EU/UK/KR)*, **HY-Motion 1.0** *(Tencent Community regional opt-in; excludes EU/UK/KR)*, and **NeRFStudio**.
 
 ## What It Does
 
-**Rocko 3D Studio** (`v0.4.0`) brings local 3D generation, procedural PBR modeling, offscreen Ashen Core rendering, and 1-click isolated GPU 3D backends into Agent Rocko. [Agent Rocko](https://github.com/aivrar/AgentRocko) · [TRELLIS.2](https://github.com/microsoft/TRELLIS.2) · [Ashen Engine](https://github.com/nkieswetter/ashen-engine)
+**Rocko 3D Studio** (`v0.4.1`) brings local 3D generation, procedural PBR modeling, offscreen Ashen Core rendering, RaySynapse WebGPU model inspection, and 1-click isolated GPU 3D backends into Agent Rocko. [Agent Rocko](https://github.com/aivrar/AgentRocko) · [TRELLIS.2](https://github.com/microsoft/TRELLIS.2) · [Ashen Engine](https://github.com/nkieswetter/ashen-engine)
 
 - **Image to Textured 3D (`GLB` + PBR):** Turn reference images into textured 3D meshes with SHA-256 verified artifact handoff.
 - **Interactive 3D Canvas Preview:** Inspect and drag-to-orbit generated meshes directly inside Agent Rocko's Canvas pane.
@@ -81,8 +85,8 @@ This app is built for [**Agent Rocko**](https://github.com/aivrar/AgentRocko) �
 | [**Agent Rocko**](https://github.com/aivrar/AgentRocko) | **Core Hub** | Local-first multi-agent AI desktop workspace (Windows & Linux), Canvas apps, Role/Skill Packs & GPU creative studios | [Website](https://agentrocko.com/) · [Wiki](https://github.com/aivrar/AgentRocko/wiki) · [Windows `.exe`](https://github.com/aivrar/AgentRocko/releases/latest) |
 | [**Rocko App Manager**](https://github.com/aivrar/rocko-app-manager) | `v1.2.1` | Starter hub & visual App Builder — pin apps, wrap GitHub repos, design `rocko-app.json` blueprints | [Wiki](https://github.com/aivrar/rocko-app-manager/wiki) · [Releases](https://github.com/aivrar/rocko-app-manager/releases) |
 | [**Rocko DAW**](https://github.com/aivrar/rocko-daw) | `v0.3.2` | AI-native multi-track DAW — Web Audio synth, piano roll, per-track FX rack, deterministic 44.1 kHz game SFX WAVs, MIDI, FluidSynth & ACE-Step 1.5 | [Wiki](https://github.com/aivrar/rocko-daw/wiki) · [Releases](https://github.com/aivrar/rocko-daw/releases) |
-| **Rocko 3D Studio** *(this app)* | `v0.4.0` | 3D Asset Factory — 1-click install & live execution for 7 3D backends (shared Ashen Core, TRELLIS.2, TripoSR, UniRig, Hunyuan3D-2, HY-Motion, NeRFStudio), procedural PBR meshes & Canvas 3D preview | [Wiki](https://github.com/aivrar/rocko-3d-studio/wiki) · [Releases](https://github.com/aivrar/rocko-3d-studio/releases) |
-| [**Rocko Game Studio**](https://github.com/aivrar/rocko-game-studio) | `v0.2.2` | Co-driven 2D & 3D playable game workbench (Phaser/Three.js/PlayCanvas/Gelatin 3D/Rapier/Rigby2D/PixelFX/jsfxr), live Canvas playtest, HTML5 export & Godot/Unity/Unreal/Raea bridges | [Wiki](https://github.com/aivrar/rocko-game-studio/wiki) · [Releases](https://github.com/aivrar/rocko-game-studio/releases) |
+| **Rocko 3D Studio** *(this app)* | `v0.4.1` | 3D Asset Factory — 1-click install & live execution for 8 3D backends (shared Ashen Core, shared RaySynapse WebGPU Viewer, TRELLIS.2, TripoSR, UniRig, Hunyuan3D-2, HY-Motion, NeRFStudio), procedural PBR meshes & Canvas 3D preview | [Wiki](https://github.com/aivrar/rocko-3d-studio/wiki) · [Releases](https://github.com/aivrar/rocko-3d-studio/releases) |
+| [**Rocko Game Studio**](https://github.com/aivrar/rocko-game-studio) | `v0.3.2` | Co-driven 2D & 3D playable game workbench (Phaser/Three.js/PlayCanvas/Gelatin 3D/RaySynapse 3D/Rapier/Rigby2D/PixelFX/jsfxr), live Canvas playtest, HTML5 + RaySynapse WebGPU exports & 1-click Raea/Godot/RaySynapse/JS packs | [Wiki](https://github.com/aivrar/rocko-game-studio/wiki) · [Releases](https://github.com/aivrar/rocko-game-studio/releases) |
 | [**Rocko CAD Studio**](https://github.com/aivrar/rocko-cad-studio) | `v0.2.2` | Code-first parametric mechanical CAD & 3D printing workbench in millimeters — 3D Canvas preview, printability checks, CadQuery scripts, opt-in OpenSCAD CLI bridge & binary STL/OBJ export | [Wiki](https://github.com/aivrar/rocko-cad-studio/wiki) · [Releases](https://github.com/aivrar/rocko-cad-studio/releases) |
 | [**Rocko Motion Studio**](https://github.com/aivrar/rocko-motion-studio) | `v0.2.1` | Code-first 60 FPS motion graphics, explainers & launch video workbench — 7 shot recipes incl. Ashen Core 3D cinematic shot, beat-synced timeline, Brand Kits, `brag_from_repo`, external renderer handoffs & VME export | [Wiki](https://github.com/aivrar/rocko-motion-studio/wiki) · [Releases](https://github.com/aivrar/rocko-motion-studio/releases) |
 | [**Rocko Code IDE**](https://github.com/aivrar/rocko-code-ide) | `v0.1.1` | VS Code-inspired co-driven codebase workbench — live diffs, SHA-256 locking, local Git, diagnostics, bounded runner & Stage 2 OpenVSCode status | [Wiki](https://github.com/aivrar/rocko-code-ide/wiki) · [Releases](https://github.com/aivrar/rocko-code-ide/releases) |

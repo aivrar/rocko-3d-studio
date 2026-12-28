@@ -35,6 +35,7 @@ PACKS = {
     "supersplat": ("MIT", "Splat viewing and editing"),
     "model_viewer": ("Apache-2.0", "GLB preview"),
     "ashen_core": ("Apache-2.0", "Lightweight Python 3.14 ModernGL offscreen 3D renderer with trimesh mesh bridge (nkieswetter/ashen-engine, Copyright 2026 Nick — preserve NOTICE)"),
+    "raysynapse_viewer": ("MIT", "Prebuilt ~2.4 MB WebGPU GLB/glTF Model Viewer with 4 studio quality presets (georgevibing/raysynapse)"),
     "mcp_for_blender": ("GPL-3.0 (v2.4+) / MIT (<=v2.3.4)", "User-installed external Blender MCP & CC0 Poly Haven asset bridge (ahujasid/mcp-for-blender)"),
     "meshlab": ("GPL-3.0", "User-installed external MeshLab remeshing and filtering CLI (cnr-isti-vclab/meshlab)"),
     "hunyuan3d2": ("Tencent Community (regional opt-in; excludes EU/UK/KR)", "Opt-in high-resolution image/text-to-3D GPU backend (Tencent-Hunyuan/Hunyuan3D-2)"),
@@ -45,6 +46,7 @@ PACKS = {
 TENCENT_NOTICE = "External regional opt-in. The license excludes the EU, UK, and KR. Check eligibility before use."
 OPT_IN_NOTICES = {
     "ashen_core": "Use a user-installed Ashen runtime and preserve the upstream NOTICE.",
+    "raysynapse_viewer": "Use the 1-click user-installed RaySynapse WebGPU viewer (MIT) and preserve upstream NOTICES.md.",
     "mcp_for_blender": "Use a user-installed Blender MCP and check the license for its installed version.",
     "meshlab": "Use a user-installed external MeshLab under GPL-3.0.",
     "hunyuan3d2": TENCENT_NOTICE,

@@ -227,7 +227,7 @@ async function refreshBackends({ silent = false } = {}) {
     }
     const spEl = $('rt-shared-path');
     if (spEl && sharedRuntimesDir) {
-      spEl.textContent = `Shared runtimes (3D + Motion Studio): ${sharedRuntimesDir}`;
+      spEl.textContent = `Shared runtimes (3D + Motion + Game Studio): ${sharedRuntimesDir}`;
     }
     renderBackendsPanel();
     scheduleStatusPolling();
@@ -453,6 +453,30 @@ function renderBackendsPanel() {
         }
       });
       actions.appendChild(btnRender);
+    } else if (b.backend === 'raysynapse_viewer') {
+      const btnStage = document.createElement('button');
+      btnStage.type = 'button';
+      btnStage.className = 'btn btn-xs';
+      btnStage.textContent = 'Stage in RaySynapse Viewer';
+      btnStage.disabled = b.state !== 'ready';
+      btnStage.addEventListener('click', async () => {
+        btnStage.disabled = true;
+        setDrawerNotice('Staging GLB in RaySynapse WebGPU Viewer…');
+        try {
+          const payload = { backend: 'raysynapse_viewer', timeout_seconds: 60 };
+          if (selected && selected.status === 'ready') {
+            payload.input_path = `data/assets/${selected.id}/model.glb`;
+          }
+          const res = await api('backend_run', payload);
+          setDrawerNotice(`Staged RaySynapse WebGPU Viewer at ${res.output_dir}. ${res.stdout || ''}`);
+          banner(`Staged RaySynapse WebGPU Viewer at ${res.output_dir}.`);
+        } catch (err) {
+          setDrawerNotice(err.message, true);
+        } finally {
+          btnStage.disabled = b.state !== 'ready';
+        }
+      });
+      actions.appendChild(btnStage);
     }
 
     card.appendChild(actions);

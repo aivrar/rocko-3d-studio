@@ -16,7 +16,9 @@ portable runtime `.tmp` directory (never C: or `/mnt/c`).
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -28,12 +30,17 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
+import zipfile
 from contextlib import closing
 from pathlib import Path
 from typing import Any
 
 import runner
+import showcase_mesh
 import store
 from store import Fail
 
@@ -62,6 +69,28 @@ ASHEN_LICENSE_TEXT = (
     "Upstream NOTICE (Ashen Core/NOTICE), LICENSE.txt, and CC-BY-4.0.txt are preserved."
 )
 
+RAYSYNAPSE_RELEASES_API = "https://api.github.com/repos/georgevibing/raysynapse/releases?per_page=10"
+RAYSYNAPSE_LICENSE_TEXT = (
+    "MIT License (georgevibing/raysynapse). Downloads the ~2.4 MB prebuilt static WebGPU Model Viewer "
+    "(raysynapse-*-web.zip, SHA-256 verified against upstream SHA256SUMS.txt) into shared _shared_runtimes/raysynapse/viewer/ "
+    "with upstream LICENSE, NOTICES.md, and third-party licenses/ preserved."
+)
+ALLOWED_DOWNLOAD_HOSTS = frozenset(
+    {
+        "api.github.com",
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "github-releases.githubusercontent.com",
+        "codeload.github.com",
+    }
+)
+MAX_VIEWER_DOWNLOAD_BYTES = 256 * 1024 * 1024
+MAX_VIEWER_EXTRACTED_BYTES = 512 * 1024 * 1024
+MAX_VIEWER_EXTRACTED_FILES = 10_000
+MAX_METADATA_BYTES = 4 * 1024 * 1024
+VIEWER_USER_AGENT = "Rocko3DStudio/0.4.1"
+
 INSTALLABLE_BACKENDS: dict[str, dict[str, Any]] = {
     "ashen_core": {
         "display_name": "Ashen Engine",
@@ -83,6 +112,26 @@ INSTALLABLE_BACKENDS: dict[str, dict[str, Any]] = {
         "default_background": False,
         "default_timeout": DEFAULT_ASHEN_TIMEOUT,
         "pip_packages": ("moderngl", "glcontext", "pillow", "numpy", "trimesh"),
+    },
+    "raysynapse_viewer": {
+        "display_name": "RaySynapse WebGPU Viewer",
+        "repo": "georgevibing/raysynapse",
+        "upstream_url": "https://github.com/georgevibing/raysynapse",
+        "git_url": "https://github.com/georgevibing/raysynapse.git",
+        "license": "MIT",
+        "license_id": "MIT",
+        "license_url": "https://github.com/georgevibing/raysynapse/blob/main/LICENSE",
+        "license_text": RAYSYNAPSE_LICENSE_TEXT,
+        "regional_notice": "",
+        "attribution": "georgevibing/raysynapse (MIT; third-party notices preserved in NOTICES.md and licenses/)",
+        "role": "Prebuilt ~2.4 MB WebGPU GLB/glTF Model Viewer with 4 quality presets & studio lighting",
+        "kind": "webgpu_viewer",
+        "shared": True,
+        "shared_apps": ["rocko-3d-studio", "rocko-game-studio"],
+        "gpu": False,
+        "default_background": False,
+        "default_timeout": 180,
+        "pip_packages": (),
     },
     "trellis2": {
         "display_name": "TRELLIS.2",
@@ -223,6 +272,7 @@ INSTALLABLE_BACKENDS: dict[str, dict[str, Any]] = {
 
 BACKEND_ORDER = (
     "ashen_core",
+    "raysynapse_viewer",
     "trellis2",
     "triposr",
     "unirig",
@@ -334,6 +384,29 @@ def backend_paths(backend: str, data_dir: Path) -> dict[str, Path]:
     """Return canonical validated paths for a backend without creating directories."""
     meta = get_backend_meta(backend)
     safe_data = validate_safe_path(data_dir)
+    if backend == "raysynapse_viewer":
+        shared_root = resolve_shared_runtimes_dir(safe_data)
+        base_root = validate_safe_path(shared_root / "raysynapse")
+        install_root = validate_safe_path(base_root / "viewer")
+        tmp_dir = validate_safe_path(shared_root / ".tmp" / "raysynapse_viewer")
+        src_dir = validate_safe_path(install_root / "web")
+        venv_dir = src_dir
+        state_dir = install_root
+        cache_dir = tmp_dir
+        return {
+            "base_root": base_root,
+            "install_root": install_root,
+            "state_dir": state_dir,
+            "repo_dir": src_dir,
+            "venv_dir": venv_dir,
+            "venv_python": src_dir / "index.html",
+            "tmp_dir": tmp_dir,
+            "cache_dir": cache_dir,
+            "receipt_path": state_dir / RECEIPT_FILENAME,
+            "state_path": state_dir / STATE_FILENAME,
+            "log_path": state_dir / LOG_FILENAME,
+            "run_lock_path": state_dir / RUN_LOCK_FILENAME,
+        }
     if meta["shared"]:
         base_root = resolve_shared_runtimes_dir(safe_data)
         install_root = validate_safe_path(base_root / backend)
@@ -502,6 +575,23 @@ def read_verified_receipt(backend: str, data_dir: Path) -> tuple[dict[str, Any] 
                 continue
         except Fail:
             continue
+        if backend == "raysynapse_viewer":
+            web_dir = root / "web"
+            idx_file = web_dir / "index.html"
+            wasm_file = web_dir / "viewer.wasm"
+            try:
+                validate_safe_path(web_dir)
+                if (
+                    not _is_symlink_or_junction(idx_file)
+                    and not _is_symlink_or_junction(wasm_file)
+                    and idx_file.is_file()
+                    and wasm_file.is_file()
+                    and wasm_file.stat().st_size > 0
+                ):
+                    return data, root
+            except (Fail, OSError):
+                continue
+            continue
         venv_py_raw = data.get("venv_python") or data.get("entrypoint_path")
         venv_dir_raw = data.get("venv_dir")
         if not isinstance(venv_py_raw, str):
@@ -533,6 +623,15 @@ def probe_managed_ready_lstat_only(backend: str, data_dir: Path) -> bool:
             return False
         if _is_symlink_or_junction(paths["install_root"]) or _is_symlink_or_junction(paths["venv_dir"]):
             return False
+        if backend == "raysynapse_viewer":
+            idx_stat = (paths["repo_dir"] / "index.html").lstat()
+            wasm_stat = (paths["repo_dir"] / "viewer.wasm").lstat()
+            return (
+                stat.S_ISREG(idx_stat.st_mode)
+                and idx_stat.st_size > 0
+                and stat.S_ISREG(wasm_stat.st_mode)
+                and wasm_stat.st_size > 0
+            )
         p_stat = venv_py.lstat()
         if stat.S_ISREG(p_stat.st_mode) and p_stat.st_size > 0:
             return True
@@ -780,6 +879,337 @@ def _filter_torch_requirements(req_path: Path, dest_path: Path) -> Path:
     return dest_path
 
 
+def _validate_download_url(url: str) -> str:
+    if not isinstance(url, str) or not url.strip() or len(url) > 2048:
+        raise Fail("runtime.invalid_url", "Download URL must be a bounded HTTPS URL")
+    parsed = urllib.parse.urlsplit(url.strip())
+    host = (parsed.hostname or "").lower()
+    allowed = host in ALLOWED_DOWNLOAD_HOSTS or host.endswith(".githubusercontent.com")
+    if parsed.scheme != "https" or not allowed:
+        raise Fail("runtime.invalid_url", f"Blocked non-GitHub or non-HTTPS download URL: {host or url}")
+    if parsed.username or parsed.password or parsed.port not in (None, 443):
+        raise Fail("runtime.invalid_url", "Download URL contains disallowed credentials or port")
+    return url.strip()
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        _validate_download_url(resolved)
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+def _http_open(request: urllib.request.Request, timeout: int = 120):
+    opener = urllib.request.build_opener(_SafeRedirectHandler())
+    return opener.open(request, timeout=timeout)
+
+
+def _fetch_github_releases(url: str, *, timeout: int = 30) -> list[dict[str, Any]]:
+    safe_url = _validate_download_url(url)
+    req = urllib.request.Request(
+        safe_url,
+        headers={"User-Agent": VIEWER_USER_AGENT, "Accept": "application/vnd.github+json"},
+    )
+    try:
+        with _http_open(req, timeout=timeout) as resp:
+            raw = resp.read(MAX_METADATA_BYTES + 1)
+    except urllib.error.HTTPError as err:
+        raise Fail("runtime.download_failed", f"GitHub release request failed with HTTP {err.code}") from None
+    except (urllib.error.URLError, TimeoutError, OSError) as err:
+        raise Fail("runtime.download_failed", f"Network request failed: {err}") from None
+    if len(raw) > MAX_METADATA_BYTES:
+        raise Fail("runtime.size_limit", "GitHub release metadata exceeded size limit")
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise Fail("runtime.invalid_metadata", "GitHub release metadata was not valid JSON") from None
+    if isinstance(parsed, dict):
+        return [parsed]
+    if not isinstance(parsed, list):
+        raise Fail("runtime.invalid_metadata", "GitHub releases response must be a JSON array")
+    return [item for item in parsed if isinstance(item, dict)]
+
+
+def _fetch_text(url: str, *, timeout: int = 30) -> str:
+    safe_url = _validate_download_url(url)
+    req = urllib.request.Request(safe_url, headers={"User-Agent": VIEWER_USER_AGENT})
+    try:
+        with _http_open(req, timeout=timeout) as resp:
+            raw = resp.read(MAX_METADATA_BYTES + 1)
+    except (urllib.error.URLError, TimeoutError, OSError) as err:
+        raise Fail("runtime.download_failed", f"Checksum download failed: {err}") from None
+    if len(raw) > MAX_METADATA_BYTES:
+        raise Fail("runtime.size_limit", "Checksum file exceeded size limit")
+    return raw.decode("utf-8", errors="replace")
+
+
+def _download_stream_sha256(url: str, dest: Path, *, timeout: int = 120) -> tuple[str, int]:
+    safe_url = _validate_download_url(url)
+    safe_dest = validate_safe_path(dest)
+    req = urllib.request.Request(safe_url, headers={"User-Agent": VIEWER_USER_AGENT})
+    hasher = hashlib.sha256()
+    total = 0
+    try:
+        with _http_open(req, timeout=timeout) as resp, safe_dest.open("wb") as out:
+            while True:
+                chunk = resp.read(256 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_VIEWER_DOWNLOAD_BYTES:
+                    raise Fail("runtime.size_limit", "Viewer archive exceeded download size limit")
+                out.write(chunk)
+                hasher.update(chunk)
+    except Fail:
+        safe_dest.unlink(missing_ok=True)
+        raise
+    except (urllib.error.URLError, TimeoutError, OSError) as err:
+        safe_dest.unlink(missing_ok=True)
+        raise Fail("runtime.download_failed", f"Viewer archive download failed: {err}") from None
+    if total == 0:
+        safe_dest.unlink(missing_ok=True)
+        raise Fail("runtime.download_failed", "Downloaded archive was empty")
+    return hasher.hexdigest(), total
+
+
+def _parse_sha256_for_asset(text: str, asset_name: str) -> str:
+    pattern = re.compile(r"^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$")
+    base = Path(asset_name).name
+    for line in text.splitlines():
+        m = pattern.match(line.strip())
+        if not m:
+            continue
+        digest_hex, name_col = m.group(1).lower(), m.group(2).strip()
+        if name_col == asset_name or Path(name_col).name == base:
+            return digest_hex
+    raise Fail("runtime.checksum_invalid", f"Could not find a SHA-256 entry for {asset_name}")
+
+
+def _safe_extract_viewer_zip(archive_path: Path, dest_dir: Path) -> list[str]:
+    safe_dest = validate_safe_path(dest_dir)
+    safe_dest.mkdir(parents=True, exist_ok=True)
+    dest_resolved = safe_dest.resolve()
+    total_bytes = 0
+    extracted: list[str] = []
+    try:
+        zf = zipfile.ZipFile(archive_path, mode="r")
+    except (zipfile.BadZipFile, OSError) as err:
+        raise Fail("runtime.unsafe_archive", f"Invalid viewer zip archive: {err}") from None
+    with zf:
+        infos = zf.infolist()
+        if len(infos) > MAX_VIEWER_EXTRACTED_FILES:
+            raise Fail("runtime.size_limit", "Viewer zip exceeded file count limit")
+        for info in infos:
+            mode = (info.external_attr >> 16) & 0o170000
+            if mode == 0o120000:
+                raise Fail("runtime.unsafe_archive", f"Viewer zip contains disallowed symlink: {info.filename}")
+            raw_name = info.filename.replace("\\", "/")
+            if not raw_name or raw_name.startswith("/") or re.match(r"^[A-Za-z]:", raw_name) or "\x00" in raw_name:
+                raise Fail("runtime.unsafe_archive", f"Viewer zip contains unsafe path: {info.filename}")
+            parts = [p for p in raw_name.split("/") if p and p != "."]
+            if not parts:
+                continue
+            if any(p == ".." or p.lower() in {".git", ".ssh", ".env"} for p in parts):
+                raise Fail("runtime.unsafe_archive", f"Viewer zip contains traversal or sensitive path: {info.filename}")
+            target = (dest_resolved / Path(*parts)).resolve()
+            if not target.is_relative_to(dest_resolved):
+                raise Fail("runtime.unsafe_archive", f"Viewer zip entry escapes destination: {info.filename}")
+            if info.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info, "r") as src, target.open("wb") as out:
+                while True:
+                    chunk = src.read(256 * 1024)
+                    if not chunk:
+                        break
+                    total_bytes += len(chunk)
+                    if total_bytes > MAX_VIEWER_EXTRACTED_BYTES:
+                        raise Fail("runtime.size_limit", "Viewer zip exceeded extracted byte limit")
+                    out.write(chunk)
+            extracted.append("/".join(parts))
+    return extracted
+
+
+def _select_raysynapse_viewer_assets(releases: list[dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    for release in releases:
+        if not isinstance(release, dict) or release.get("draft"):
+            continue
+        assets = release.get("assets")
+        if not isinstance(assets, list):
+            continue
+        archive = next(
+            (
+                a for a in assets
+                if isinstance(a, dict)
+                and isinstance(a.get("name"), str)
+                and fnmatch.fnmatch(a["name"], "raysynapse-*-web.zip")
+                and a.get("browser_download_url")
+            ),
+            None,
+        )
+        if archive is None:
+            continue
+        checksum = next(
+            (
+                a for a in assets
+                if isinstance(a, dict)
+                and isinstance(a.get("name"), str)
+                and (a["name"] == "SHA256SUMS.txt" or "sha256" in a["name"].lower())
+                and a.get("browser_download_url")
+            ),
+            None,
+        )
+        if checksum is None:
+            raise Fail("runtime.checksum_missing", "RaySynapse release is missing SHA256SUMS.txt")
+        return release, archive, checksum
+    raise Fail("runtime.asset_missing", "No RaySynapse release contained a raysynapse-*-web.zip asset")
+
+
+def _install_raysynapse_viewer_sync(
+    data_dir: Path,
+    *,
+    timeout: int,
+    effective_pid: int,
+) -> dict[str, Any]:
+    meta = INSTALLABLE_BACKENDS["raysynapse_viewer"]
+    paths = backend_paths("raysynapse_viewer", data_dir)
+    paths["state_dir"].mkdir(parents=True, exist_ok=True)
+    paths["tmp_dir"].mkdir(parents=True, exist_ok=True)
+    started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+    def write_state(state: str, phase: str, *, error: str = "", finished: bool = False) -> None:
+        payload: dict[str, Any] = {
+            "backend": "raysynapse_viewer",
+            "state": state,
+            "phase": phase,
+            "pid": None if finished else effective_pid,
+            "started_at": started_at,
+            "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "install_path": str(paths["install_root"]),
+            "repo_path": str(paths["repo_dir"]),
+            "venv_dir": str(paths["venv_dir"]),
+            "shared_runtime": True,
+            "reuse_system_torch": False,
+            "error": error,
+        }
+        if finished:
+            payload["finished_at"] = payload["updated_at"]
+        _atomic_write_json(paths["state_path"], payload)
+
+    write_state("installing", "fetching_release")
+    stage_dir = validate_safe_path(paths["tmp_dir"] / f"stage_viewer_{uuid.uuid4().hex[:8]}")
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    backup_web: Path | None = None
+
+    with paths["log_path"].open("w", encoding="utf-8") as log_fh:
+        log_fh.write(
+            f"=== Rocko 3D Studio v0.4.1 Installer: {meta['display_name']} (raysynapse_viewer) ===\n"
+            f"Releases API: {RAYSYNAPSE_RELEASES_API}\n"
+            f"Install root: {paths['install_root']}\n"
+        )
+        log_fh.flush()
+        try:
+            releases = _fetch_github_releases(RAYSYNAPSE_RELEASES_API, timeout=min(timeout, 45))
+            release, archive_asset, checksum_asset = _select_raysynapse_viewer_assets(releases)
+            tag = str(release.get("tag_name") or release.get("name") or "latest")
+            archive_name = str(archive_asset["name"])
+            log_fh.write(f"Selected release {tag}: {archive_name}\n")
+            log_fh.flush()
+
+            write_state("installing", "downloading")
+            zip_path = stage_dir / "raysynapse-web.zip"
+            actual_sha256, size_bytes = _download_stream_sha256(
+                archive_asset["browser_download_url"], zip_path, timeout=min(timeout, 120)
+            )
+            checksum_text = _fetch_text(checksum_asset["browser_download_url"], timeout=min(timeout, 45))
+            expected_sha256 = _parse_sha256_for_asset(checksum_text, archive_name)
+            if not hmac.compare_digest(actual_sha256, expected_sha256):
+                raise Fail(
+                    "runtime.checksum_mismatch",
+                    f"SHA-256 verification failed for {archive_name} (expected {expected_sha256}, got {actual_sha256})",
+                )
+            log_fh.write(f"SHA-256 verified: {actual_sha256} ({size_bytes} bytes)\n")
+            log_fh.flush()
+
+            write_state("installing", "extracting")
+            extracted_web = stage_dir / "web"
+            extracted_files = _safe_extract_viewer_zip(zip_path, extracted_web)
+            required_files = ("index.html", "viewer.js", "viewer.wasm", "viewer.data")
+            missing_req = [f for f in required_files if not (extracted_web / f).is_file() or (extracted_web / f).stat().st_size <= 0]
+            if missing_req:
+                raise Fail(
+                    "runtime.archive_incomplete",
+                    f"RaySynapse viewer zip missing required files: {', '.join(missing_req)}",
+                )
+
+            write_state("installing", "finalizing")
+            paths["repo_dir"].parent.mkdir(parents=True, exist_ok=True)
+            if paths["repo_dir"].exists():
+                backup_web = validate_safe_path(paths["tmp_dir"] / f"web_backup_{uuid.uuid4().hex[:8]}")
+                os.replace(paths["repo_dir"], backup_web)
+            try:
+                os.replace(extracted_web, paths["repo_dir"])
+            except Exception:
+                if backup_web is not None and backup_web.exists() and not paths["repo_dir"].exists():
+                    os.replace(backup_web, paths["repo_dir"])
+                raise
+            finally:
+                if backup_web is not None and backup_web.exists():
+                    shutil.rmtree(backup_web, ignore_errors=True)
+
+            license_files, notice_files = _scan_license_and_notice_files(paths["repo_dir"])
+            installed_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            receipt: dict[str, Any] = {
+                "schema_version": RECEIPT_SCHEMA_VERSION,
+                "managed": True,
+                "backend": "raysynapse_viewer",
+                "display_name": meta["display_name"],
+                "repo": meta["repo"],
+                "upstream_url": meta["upstream_url"],
+                "license": meta["license"],
+                "license_url": meta["license_url"],
+                "attribution": meta["attribution"],
+                "license_accepted": True,
+                "installed_at": installed_at,
+                "shared": True,
+                "shared_apps": list(meta["shared_apps"]),
+                "install_root": str(paths["install_root"]),
+                "src_dir": str(paths["repo_dir"]),
+                "repo_dir": str(paths["repo_dir"]),
+                "viewer_dir": str(paths["repo_dir"]),
+                "entrypoint_path": str(paths["repo_dir"] / "index.html"),
+                "asset_name": archive_name,
+                "archive_sha256": actual_sha256,
+                "archive_size_bytes": size_bytes,
+                "checksum_verified": True,
+                "version": tag.lstrip("v"),
+                "tag": tag,
+                "file_count": len(extracted_files),
+                "license_files": license_files,
+                "notice_files": notice_files,
+                "verification": {
+                    "required_files": list(required_files),
+                    "viewer_wasm_bytes": (paths["repo_dir"] / "viewer.wasm").stat().st_size,
+                    "viewer_data_bytes": (paths["repo_dir"] / "viewer.data").stat().st_size,
+                },
+            }
+            _atomic_write_json(paths["receipt_path"], receipt)
+            log_fh.write(f"=== Install complete: raysynapse_viewer ({receipt['version']}) ===\n")
+            log_fh.flush()
+            write_state("ready", "complete", finished=True)
+            return receipt
+        except Exception as exc:
+            err_msg = exc.message if isinstance(exc, Fail) else f"{type(exc).__name__}: {exc}"
+            log_fh.write(f"[FAILED] {err_msg}\n")
+            log_fh.flush()
+            write_state("failed", "failed", error=err_msg[:500], finished=True)
+            raise
+        finally:
+            if stage_dir.exists():
+                shutil.rmtree(stage_dir, ignore_errors=True)
+
+
 def run_install_sync(
     backend: str,
     data_dir: Path,
@@ -793,6 +1223,9 @@ def run_install_sync(
     paths = backend_paths(backend, data_dir)
     timeout = timeout_seconds or int(meta["default_timeout"])
     effective_pid = pid if pid is not None else os.getpid()
+
+    if backend == "raysynapse_viewer":
+        return _install_raysynapse_viewer_sync(data_dir, timeout=timeout, effective_pid=effective_pid)
 
     paths["state_dir"].mkdir(parents=True, exist_ok=True)
     paths["tmp_dir"].mkdir(parents=True, exist_ok=True)
@@ -1384,7 +1817,8 @@ def backend_remove(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
             raise Fail("runtime.not_installed", f"Backend '{backend}' is not installed")
         safe_t = validate_safe_path(target)
         expected_parent = validate_safe_path(paths["base_root"])
-        if safe_t.parent != expected_parent or safe_t.name != backend:
+        expected_leaf = "viewer" if backend == "raysynapse_viewer" else backend
+        if safe_t.parent != expected_parent or safe_t.name != expected_leaf:
             raise Fail("tri.unsafe_path", "Refusing to remove unexpected runtime directory")
         # Require at least one managed marker before deleting a shared/local directory
         managed_markers = (
@@ -1676,6 +2110,142 @@ def backend_run(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     log_path = out_dir / "run.log"
     repo_dir = validate_safe_path(receipt.get("src_dir") or receipt.get("repo_dir") or paths["repo_dir"])
+
+    if backend == "raysynapse_viewer":
+        started = time.monotonic()
+        # Zero-bloat design: stage ONLY the model GLB + lightweight serve.py + launch receipt per run;
+        # serve static viewer assets (index.html, viewer.wasm, viewer.data, etc.) directly from shared repo_dir!
+        staged_model_name = "model.glb"
+        if input_abs is not None:
+            staged_model_name = input_abs.name
+            shutil.copy2(input_abs, out_dir / staged_model_name)
+        else:
+            import factory as _factory  # local import avoids circular startup import
+            pts, faces, face_mats = showcase_mesh.build_valkyrie_drone(2)
+            (out_dir / staged_model_name).write_bytes(_factory.encode_glb(pts, faces, face_materials=face_mats))
+
+        model_path = out_dir / staged_model_name
+        model_bytes = model_path.read_bytes()
+        model_sha = hashlib.sha256(model_bytes).hexdigest()
+
+        serve_py = (
+            "#!/usr/bin/env python3\n"
+            "\"\"\"Zero-dependency loopback HTTP server mounting the shared RaySynapse WebGPU Viewer without duplicating bytes.\"\"\"\n"
+            "import http.server, mimetypes, os, sys, urllib.parse\n"
+            "from pathlib import Path\n\n"
+            "mimetypes.add_type('text/javascript; charset=utf-8', '.mjs')\n"
+            "mimetypes.add_type('text/javascript; charset=utf-8', '.js')\n"
+            "mimetypes.add_type('application/wasm', '.wasm')\n"
+            "mimetypes.add_type('model/gltf-binary', '.glb')\n\n"
+            "RUN_DIR = Path(__file__).resolve().parent\n"
+            f"VIEWER_DIR = Path(os.environ.get('RAYSYNAPSE_VIEWER_DIR') or {json.dumps(str(repo_dir))}).resolve()\n\n"
+            "class Handler(http.server.SimpleHTTPRequestHandler):\n"
+            "    def end_headers(self):\n"
+            "        self.send_header('Cache-Control', 'no-store')\n"
+            "        self.send_header('Cross-Origin-Resource-Policy', 'same-origin')\n"
+            "        self.send_header('Referrer-Policy', 'no-referrer')\n"
+            "        self.send_header('X-Content-Type-Options', 'nosniff')\n"
+            "        super().end_headers()\n\n"
+            "    def do_GET(self):\n"
+            "        if urllib.parse.urlsplit(self.path).path == '/favicon.ico':\n"
+            "            self.send_response(204)\n"
+            "            self.end_headers()\n"
+            "            return\n"
+            "        super().do_GET()\n\n"
+            "    def translate_path(self, path):\n"
+            "        clean = urllib.parse.unquote(urllib.parse.urlsplit(path).path).lstrip('/')\n"
+            "        if clean and clean.startswith('model/'):\n"
+            "            cand = (RUN_DIR / clean[len('model/'):]).resolve()\n"
+            "            if cand == RUN_DIR or cand.is_relative_to(RUN_DIR):\n"
+            "                return str(cand)\n"
+            "            return str(RUN_DIR / '__blocked__')\n"
+            "        target = 'index.html' if not clean else clean\n"
+            "        cand = (VIEWER_DIR / target).resolve()\n"
+            "        if cand == VIEWER_DIR or cand.is_relative_to(VIEWER_DIR):\n"
+            "            return str(cand)\n"
+            "        return str(VIEWER_DIR / '__blocked__')\n\n"
+            "if __name__ == '__main__':\n"
+            "    port = int(sys.argv[1]) if len(sys.argv) > 1 else 8080\n"
+            "    handler = lambda *a, **kw: Handler(*a, directory=str(VIEWER_DIR), **kw)\n"
+            "    with http.server.ThreadingHTTPServer(('127.0.0.1', port), handler) as httpd:\n"
+            "        print(f'Serving RaySynapse WebGPU Viewer at http://127.0.0.1:{httpd.server_address[1]}/ (shared: {VIEWER_DIR})')\n"
+            "        httpd.serve_forever()\n"
+        )
+        serve_path = out_dir / "serve.py"
+        serve_path.write_text(serve_py, encoding="utf-8")
+
+        launch_meta = {
+            "backend": "raysynapse_viewer",
+            "version": str(receipt.get("version") or ""),
+            "shared_viewer_dir": str(repo_dir),
+            "staged_model": f"data/runs/raysynapse_viewer/{run_id}/{staged_model_name}",
+            "staged_model_bytes": len(model_bytes),
+            "staged_model_sha256": model_sha,
+            "zero_copy_viewer": True,
+            "serve_command": f"python3 {serve_path} 8080",
+            "instructions": (
+                "Start the loopback server with python3 serve.py 8080 (serves viewer assets directly from shared runtime "
+                "with zero per-run duplication), open http://127.0.0.1:8080/ in a WebGPU browser, and drop "
+                f"{staged_model_name} into the viewer window."
+            ),
+        }
+        launch_path = out_dir / "viewer_launch.json"
+        launch_path.write_text(json.dumps(launch_meta, indent=2) + "\n", encoding="utf-8")
+
+        host_py = _resolve_host_python()
+        env = _build_isolated_env(paths["tmp_dir"], paths["cache_dir"])
+        proc = subprocess.run(
+            [host_py, "-m", "py_compile", str(serve_path)],
+            cwd=str(out_dir),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=min(timeout_seconds, 30),
+            check=False,
+        )
+        elapsed = round(time.monotonic() - started, 3)
+        stdout_text = (
+            f"Staged RaySynapse WebGPU Viewer v{receipt.get('version') or ''} launcher (zero-copy shared: {repo_dir}) + "
+            f"{staged_model_name} ({len(model_bytes)} bytes) at data/runs/raysynapse_viewer/{run_id}\n"
+            f"Serve: python3 {serve_path} 8080"
+        )
+        stderr_text = (proc.stderr or "")[:MAX_RUN_STDOUT_CHARS]
+        log_path.write_text(f"$ python3 -m py_compile {serve_path}\n{stdout_text}\n{stderr_text}\n", encoding="utf-8")
+        if proc.returncode != 0:
+            raise Fail(
+                "runtime.run_failed",
+                f"RaySynapse viewer launcher validation failed: {stderr_text[:400]}",
+                backend=backend,
+                returncode=proc.returncode,
+                log_path=f"data/runs/{backend}/{run_id}/run.log",
+            )
+        app_dir = data_dir.parent
+        priority_paths = [launch_path, serve_path, model_path]
+        artifacts: list[dict[str, Any]] = []
+        for fpath in priority_paths:
+            if fpath.is_file() and not _is_symlink_or_junction(fpath):
+                raw_b = fpath.read_bytes()
+                artifacts.append(
+                    {
+                        "relative_path": fpath.relative_to(app_dir).as_posix(),
+                        "bytes": len(raw_b),
+                        "sha256": hashlib.sha256(raw_b).hexdigest(),
+                    }
+                )
+        return {
+            "backend": backend,
+            "run_id": run_id,
+            "returncode": 0,
+            "output_dir": f"data/runs/{backend}/{run_id}",
+            "log_path": f"data/runs/{backend}/{run_id}/run.log",
+            "artifacts": artifacts,
+            "stdout": stdout_text[:MAX_RUN_STDOUT_CHARS],
+            "stderr": stderr_text,
+            "elapsed_seconds": elapsed,
+            "command": ["python3", str(serve_path), "8080"],
+        }
 
     cmd = _discover_run_command(
         backend,

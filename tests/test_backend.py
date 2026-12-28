@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import io
 import json
 import os
 import sqlite3
@@ -7,6 +8,7 @@ import struct
 import subprocess
 import sys
 import time
+import zipfile
 from pathlib import Path
 
 import tempfile
@@ -24,6 +26,7 @@ SAVE = dict(name="Chair", image_ref="", seed=1, steps=12, texture_size=1024, tar
 
 OPT_IN_PACKS = {
     "ashen_core": ("Apache-2.0", "Lightweight Python 3.14 ModernGL offscreen 3D renderer with trimesh mesh bridge (nkieswetter/ashen-engine, Copyright 2026 Nick — preserve NOTICE)"),
+    "raysynapse_viewer": ("MIT", "Prebuilt ~2.4 MB WebGPU GLB/glTF Model Viewer with 4 studio quality presets (georgevibing/raysynapse)"),
     "mcp_for_blender": ("GPL-3.0 (v2.4+) / MIT (<=v2.3.4)", "User-installed external Blender MCP & CC0 Poly Haven asset bridge (ahujasid/mcp-for-blender)"),
     "meshlab": ("GPL-3.0", "User-installed external MeshLab remeshing and filtering CLI (cnr-isti-vclab/meshlab)"),
     "hunyuan3d2": ("Tencent Community (regional opt-in; excludes EU/UK/KR)", "Opt-in high-resolution image/text-to-3D GPU backend (Tencent-Hunyuan/Hunyuan3D-2)"),
@@ -175,7 +178,7 @@ class BackendTests(unittest.TestCase):
 
     def test_manifest_object_schemas_are_strict(self):
         manifest = json.loads((Path(__file__).parents[1] / "rocko-app.json").read_text())
-        self.assertEqual(manifest["version"], "0.4.0")
+        self.assertEqual(manifest["version"], "0.4.1")
         self.assertCountEqual([tool["name"] for tool in manifest["tools"]], main.TOOLS.keys())
 
         def check(schema):
@@ -230,7 +233,7 @@ class BackendTests(unittest.TestCase):
                 patch("subprocess.Popen", side_effect=AssertionError("probe launched a process")):
             result = call(self.context, "backend_catalog")
         self.assertTrue(result["ok"], result)
-        self.assertEqual(len(result["backends"]), 17)
+        self.assertEqual(len(result["backends"]), 18)
         self.assertTrue(all(p["ready"] and not p["missing"] for p in result["backends"]))
         (runtime / "ashen_core/entrypoint").write_bytes(b"")
         plan = self.success("ashen_render_plan", shape="cube")
@@ -593,7 +596,7 @@ class BackendTests(unittest.TestCase):
         # Read-only status check must succeed without creating data/
         self.context["read_only"] = True
         status_all = self.success("backend_install_status")
-        self.assertEqual(len(status_all["backends"]), 7)
+        self.assertEqual(len(status_all["backends"]), 8)
         self.assertTrue(all(b["state"] == "not_installed" for b in status_all["backends"]))
         self.assertFalse((self.root / "data").exists())
 
@@ -1027,3 +1030,100 @@ class BackendTests(unittest.TestCase):
             )
             self.assertTrue(second["already_running"])
             self.assertEqual(len(spawned_calls), 1)
+
+    def test_raysynapse_viewer_install_stage_and_remove_preserves_sdk(self):
+        class _FakeResp:
+            def __init__(self, data: bytes):
+                self._buf = io.BytesIO(data)
+            def read(self, n=-1):
+                return self._buf.read(n)
+            def __enter__(self):
+                return self
+            def __exit__(self, *exc):
+                self._buf.close()
+                return False
+
+        zbuf = io.BytesIO()
+        with zipfile.ZipFile(zbuf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("index.html", "<!doctype html><title>RaySynapse Viewer</title>")
+            zf.writestr("viewer.js", "console.log('viewer');")
+            zf.writestr("viewer.wasm", b"\x00asm\x01\x00\x00\x00")
+            zf.writestr("viewer.data", b"PACKDATA")
+            zf.writestr("viewer-ui.mjs", "export default {};")
+            zf.writestr("LICENSE", "MIT License\n")
+            zf.writestr("NOTICES.md", "Third-party notices\n")
+        zip_bytes = zbuf.getvalue()
+        zip_sha = hashlib.sha256(zip_bytes).hexdigest()
+        sums_bytes = f"{zip_sha}  raysynapse-0.1.0-alpha.12-web.zip\n".encode("utf-8")
+        releases_bytes = json.dumps([
+            {
+                "tag_name": "v0.1.0-alpha.12",
+                "draft": False,
+                "assets": [
+                    {
+                        "name": "raysynapse-0.1.0-alpha.12-web.zip",
+                        "browser_download_url": "https://github.com/georgevibing/raysynapse/releases/download/v0.1.0-alpha.12/raysynapse-0.1.0-alpha.12-web.zip",
+                    },
+                    {
+                        "name": "SHA256SUMS.txt",
+                        "browser_download_url": "https://github.com/georgevibing/raysynapse/releases/download/v0.1.0-alpha.12/SHA256SUMS.txt",
+                    },
+                ],
+            }
+        ]).encode("utf-8")
+
+        # 1. Checksum mismatch rejected cleanly
+        def fake_bad_open(req, timeout=120):
+            if "api.github.com" in req.full_url:
+                return _FakeResp(releases_bytes)
+            if "SHA256SUMS" in req.full_url:
+                return _FakeResp(b"f" * 64 + b"  raysynapse-0.1.0-alpha.12-web.zip\n")
+            return _FakeResp(zip_bytes)
+
+        with patch.object(runtimes, "_http_open", side_effect=fake_bad_open):
+            bad = call(self.context, "backend_install", backend="raysynapse_viewer", accept_license=True, background=False)
+        self.assertFalse(bad["ok"])
+        self.assertEqual(bad["error"]["code"], "runtime.checksum_mismatch")
+
+        # 2. Valid SHA-256 install succeeds into shared _shared_runtimes/raysynapse/viewer
+        def fake_good_open(req, timeout=120):
+            if "api.github.com" in req.full_url:
+                return _FakeResp(releases_bytes)
+            if "SHA256SUMS" in req.full_url:
+                return _FakeResp(sums_bytes)
+            return _FakeResp(zip_bytes)
+
+        with patch.object(runtimes, "_http_open", side_effect=fake_good_open):
+            inst = self.success("backend_install", backend="raysynapse_viewer", accept_license=True, background=False)
+        self.assertEqual(inst["state"], "ready")
+        self.assertTrue(inst["shared_runtime"])
+        self.assertEqual(inst["version"], "0.1.0-alpha.12")
+        self.assertTrue(inst["installed_path"].endswith("/raysynapse/viewer"))
+
+        # 3. backend_catalog detects managed viewer via lstat-only probe
+        with patch.object(Path, "open", side_effect=AssertionError("probe read a file")):
+            cat = call(self.context, "backend_catalog")
+        self.assertTrue(cat["ok"], cat)
+        entry = next(b for b in cat["backends"] if b["name"] == "raysynapse_viewer")
+        self.assertTrue(entry["ready"])
+
+        # 4. backend_run stages zero-copy viewer launcher + hero Valkyrie Drone GLB (no duplicate viewer.wasm!)
+        run_res = self.success("backend_run", backend="raysynapse_viewer", timeout_seconds=30)
+        self.assertEqual(run_res["returncode"], 0)
+        out_dir = self.root / run_res["output_dir"]
+        self.assertFalse((out_dir / "viewer.wasm").exists())
+        self.assertTrue((out_dir / "model.glb").is_file())
+        self.assertTrue((out_dir / "model.glb").read_bytes().startswith(b"glTF"))
+        self.assertTrue((out_dir / "serve.py").is_file())
+        self.assertIn(str(self.shared_root / "raysynapse" / "viewer" / "web"), (out_dir / "serve.py").read_text(encoding="utf-8"))
+        self.assertTrue((out_dir / "viewer_launch.json").is_file())
+
+        # 5. Removing raysynapse_viewer leaves sibling Game Studio SDK untouched
+        sibling_sdk = self.shared_root / "raysynapse" / "sdk"
+        sibling_sdk.mkdir(parents=True, exist_ok=True)
+        (sibling_sdk / "marker.txt").write_text("sdk-kept", encoding="utf-8")
+
+        rem = self.success("backend_remove", backend="raysynapse_viewer")
+        self.assertTrue(rem["removed"])
+        self.assertTrue((sibling_sdk / "marker.txt").is_file())
+        self.assertEqual(self.success("backend_install_status", backend="raysynapse_viewer")["state"], "not_installed")
