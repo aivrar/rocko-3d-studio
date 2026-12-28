@@ -1,4 +1,4 @@
-# 3D Studio 0.3.0 tool guide
+# 3D Studio 0.3.1 tool guide
 
 ## Choose a workflow
 
