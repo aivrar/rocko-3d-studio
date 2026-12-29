@@ -4,6 +4,7 @@ import hashlib
 import os
 import re
 import shutil
+import struct
 import sys
 import uuid
 from contextlib import closing
@@ -37,7 +38,21 @@ def _aid(a):
 
 def _data(ctx):
     app = Path(ctx["db_path"]).parent.parent
-    return app, app / "data"
+    data = app / "data"
+    if data.is_symlink():
+        raise Fail("tri.unsafe_path", "Symlinks are prohibited for data directory")
+    return app, data
+
+
+def _assert_no_symlinks_under(base, *parts):
+    cur = base
+    if cur.is_symlink():
+        raise Fail("tri.unsafe_path", f"Symlink prohibited: {cur.name}")
+    for part in parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise Fail("tri.unsafe_path", f"Symlink prohibited: {part}")
+    return cur
 
 
 def _writable(ctx):
@@ -46,6 +61,8 @@ def _writable(ctx):
 
 
 def _sha(path):
+    if Path(path).is_symlink():
+        raise Fail("tri.unsafe_path", f"Symlink prohibited: {Path(path).name}")
     h = hashlib.sha256()
     with open(path, "rb") as f:
         for b in iter(lambda: f.read(1 << 20), b""):
@@ -67,7 +84,7 @@ def _check(row, data):
     if not ref:
         add("error", "No source image attached")
     else:
-        inbox = data / "inbox"
+        inbox = _assert_no_symlinks_under(data, "inbox")
         hits = [p for p in inbox.glob(ref[7:] + ".*") if p.is_file() and not p.is_symlink()] if inbox.is_dir() else []
         if not hits:
             add("error", "Image not found in data/inbox")
@@ -87,7 +104,8 @@ def _check(row, data):
 def asset_list(a, ctx):
     with closing(store.connect(ctx["db_path"], True)) as c:
         rows = store.all_assets(c)
-    return {"assets": [{k: r[k] for k in ("id", "name", "image_ref", "status", "revision")} for r in rows]}
+    cols = ("id", "name", "image_ref", "status", "revision", "seed", "steps", "texture_size", "target_faces")
+    return {"assets": [{k: r[k] for k in cols} for r in rows]}
 
 
 def asset_save(a, ctx):
@@ -127,7 +145,7 @@ def generate_3d(a, ctx):
     if errs:
         raise Fail("tri.preflight_failed", errs[0])
     prog = ctx.get("report_progress") or (lambda p, m: None)
-    adir = data / "assets" / aid
+    adir = _assert_no_symlinks_under(data, "assets", aid)
     work = adir / (".work-" + uuid.uuid4().hex[:8])
 
     def status(st, sha=None):
@@ -140,15 +158,29 @@ def generate_3d(a, ctx):
         prog(1, "starting GPU job")
         runner.run(app, img, work, dict(row), ctx.get("gpu_device"), prog, aid)
         for f in OUT_FILES:
-            if not (work / f).is_file():
+            out_f = work / f
+            if out_f.is_symlink() or not out_f.is_file():
                 raise runner.JobError("GPU job did not produce " + f)
         if (work / "model.glb").read_bytes()[:4] != b"glTF":
             raise runner.JobError("model.glb is not a GLB file")
         pos, idx = (work / "positions.f32").stat().st_size, (work / "indices.u32").stat().st_size
         if pos % 12 or idx % 12 or idx // 12 > 8000:
             raise runner.JobError("Preview mesh is malformed")
+        v_count = pos // 12
+        idx_bytes = (work / "indices.u32").read_bytes()
+        if idx_bytes:
+            indices = struct.unpack(f"<{len(idx_bytes) // 4}I", idx_bytes)
+            if v_count == 0 or max(indices) >= v_count:
+                raise runner.JobError("Preview mesh has out-of-range vertex indices")
         for f in OUT_FILES:
-            os.replace(work / f, adir / f)
+            dst_f = _assert_no_symlinks_under(adir, f)
+            os.replace(work / f, dst_f)
+        stale_mat = adir / "materials.u8"
+        if stale_mat.is_symlink() or stale_mat.exists():
+            try:
+                stale_mat.unlink()
+            except FileNotFoundError:
+                pass
         sha = _sha(adir / "model.glb")
     except Exception as e:
         status("failed")
@@ -165,12 +197,13 @@ def mesh_preview(a, ctx):
     names = {"positions": "positions.f32", "indices": "indices.u32", "materials": "materials.u8"}
     if not isinstance(part, str) or part not in names:
         raise Fail("tri.invalid", "part must be positions, indices, or materials")
-    d = _data(ctx)[1] / "assets" / aid
-    ps, ix = d / names["positions"], d / names["indices"]
+    d = _assert_no_symlinks_under(_data(ctx)[1], "assets", aid)
+    ps = _assert_no_symlinks_under(d, names["positions"])
+    ix = _assert_no_symlinks_under(d, names["indices"])
     if not ps.is_file() or not ix.is_file():
         raise Fail("tri.no_preview", "No preview mesh; generate the asset first")
     v_count, t_count = ps.stat().st_size // 12, ix.stat().st_size // 12
-    p = d / names[part]
+    p = _assert_no_symlinks_under(d, names[part])
     if part == "materials" and not p.is_file():
         if off > 0:
             raise Fail("tri.invalid", "offset is past the end of the file")
@@ -190,7 +223,7 @@ def mesh_preview(a, ctx):
 def asset_export(a, ctx):
     aid = _aid(a)
     row = _row(ctx, aid)
-    p = _data(ctx)[1] / "assets" / aid / "model.glb"
+    p = _assert_no_symlinks_under(_data(ctx)[1], "assets", aid, "model.glb")
     if not row["output_sha"] or not p.is_file():
         raise Fail("tri.not_generated", "No generated model for this asset")
     sha = _sha(p)

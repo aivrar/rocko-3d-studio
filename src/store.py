@@ -10,18 +10,37 @@ output_sha TEXT NOT NULL DEFAULT '',updated_ns INTEGER NOT NULL)"""
 GEN = ("image_ref", "seed", "steps", "texture_size", "target_faces")
 
 
+APP_STATE_SCHEMA = """CREATE TABLE IF NOT EXISTS app_state(
+id INTEGER PRIMARY KEY,
+state_json TEXT NOT NULL DEFAULT '{}',
+state_revision INTEGER NOT NULL DEFAULT 0,
+updated_at_ns INTEGER NOT NULL DEFAULT 0)"""
+
+
 class Fail(Exception):
     def __init__(self, code, message, **extra):
         super().__init__(message)
         self.code, self.message, self.extra = code, message, extra
 
 
+def _ensure_state_revision_column(conn):
+    conn.execute(APP_STATE_SCHEMA)
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(app_state)").fetchall()}
+    if "state_revision" not in cols:
+        conn.execute("ALTER TABLE app_state ADD COLUMN state_revision INTEGER NOT NULL DEFAULT 0")
+
+
 def connect(db_path, read_only):
     if read_only:
-        conn = sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True, timeout=10)
+        conn = sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True, timeout=30)
+        conn.execute("PRAGMA busy_timeout = 30000")
     else:
-        conn = sqlite3.connect(db_path, timeout=10, isolation_level=None)
+        conn = sqlite3.connect(db_path, timeout=30, isolation_level=None)
+        conn.execute("PRAGMA busy_timeout = 30000")
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
         conn.execute(SCHEMA)
+        _ensure_state_revision_column(conn)
     conn.row_factory = sqlite3.Row
     return conn
 

@@ -1,5 +1,6 @@
 """Starts the GPU-venv child (argument list, no shell, rebuilt env) and always ends it."""
 import os
+import signal
 import subprocess
 import threading
 from pathlib import Path
@@ -17,7 +18,12 @@ class JobError(Exception):
 
 def paths(data):
     rt = Path(data) / "runtime"
-    return rt / "venv" / "bin" / "python", rt / "src", rt / "cache"
+    if os.name == "nt":
+        win_py = rt / "venv" / "Scripts" / "python.exe"
+        py = win_py if win_py.is_file() else (rt / "venv" / "bin" / "python")
+    else:
+        py = rt / "venv" / "bin" / "python"
+    return py, rt / "src", rt / "cache"
 
 
 def missing(data):
@@ -33,16 +39,36 @@ def missing(data):
     return out
 
 
+def _kill_process_tree(proc):
+    if proc.poll() is not None:
+        return
+    try:
+        if os.name != "nt" and hasattr(os, "killpg"):
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        else:
+            proc.kill()
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
 def run(app, image, out, p, device, report, tag, timeout=3500):
     data = Path(app) / "data"
     py, src, cache = paths(data)
     (data / "logs").mkdir(parents=True, exist_ok=True)
     for d in ("home", "tmp", "hf", "torch", "pip"):
         (cache / d).mkdir(parents=True, exist_ok=True)
-    env = {"PATH": "/usr/bin:/bin", "HOME": str(cache / "home"), "TMPDIR": str(cache / "tmp"),
+    env = {"PATH": os.defpath if os.name == "nt" else "/usr/bin:/bin", "HOME": str(cache / "home"),
+           "TMPDIR": str(cache / "tmp"), "TEMP": str(cache / "tmp"), "TMP": str(cache / "tmp"),
            "HF_HOME": str(cache / "hf"), "TORCH_HOME": str(cache / "torch"),
            "PIP_CACHE_DIR": str(cache / "pip"), "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1",
            "PYTHONNOUSERSITE": "1", "PYTHONUNBUFFERED": "1"}
+    if os.name == "nt":
+        for k in ("SYSTEMROOT", "COMSPEC", "WINDIR"):
+            if k in os.environ:
+                env[k] = os.environ[k]
     cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
     if cvd is None and device is not None:
         cvd = str(device)
@@ -52,10 +78,14 @@ def run(app, image, out, p, device, report, tag, timeout=3500):
            "--src", str(src), "--image", str(image), "--out", str(out), "--seed", str(p["seed"]),
            "--steps", str(p["steps"]), "--texture-size", str(p["texture_size"]),
            "--target-faces", str(p["target_faces"])]
+    popen_kwargs = dict(cwd=str(out), env=env, stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE, stderr=None, text=True)
+    if os.name != "nt":
+        popen_kwargs["start_new_session"] = True
     with open(data / "logs" / f"{tag}.log", "ab") as log:
-        proc = subprocess.Popen(cmd, cwd=str(out), env=env, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=log, text=True)
-        timer = threading.Timer(timeout, proc.kill)
+        popen_kwargs["stderr"] = log
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+        timer = threading.Timer(timeout, _kill_process_tree, args=(proc,))
         timer.start()
         try:
             for line in proc.stdout:
@@ -69,7 +99,7 @@ def run(app, image, out, p, device, report, tag, timeout=3500):
         finally:
             timer.cancel()
             if proc.poll() is None:
-                proc.kill()
+                _kill_process_tree(proc)
                 proc.wait()
     if rc != 0:
         raise JobError(f"GPU job failed (exit {rc}); see data/logs/{tag}.log")

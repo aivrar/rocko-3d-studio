@@ -113,13 +113,17 @@ export function connect(
         entry.reject(makeError('bridge.too_large', `Message exceeds ${MAX_BYTES} bytes`, false));
         continue;
       }
+      const timeoutMs =
+        Number.isFinite(entry.timeoutMs) && entry.timeoutMs >= 1000
+          ? Math.min(entry.timeoutMs, 3600000)
+          : INVOKE_TIMEOUT_MS;
       const timer = setTimeout(() => {
         const active = inFlight.get(requestId);
         if (!active) return;
         inFlight.delete(requestId);
         active.entry.reject(makeError('bridge.timeout', 'Host invoke timed out', false));
         pump();
-      }, INVOKE_TIMEOUT_MS);
+      }, timeoutMs);
       timer.unref?.();
       inFlight.set(requestId, { entry, timer });
       post(msg);
@@ -225,7 +229,7 @@ export function connect(
     applyMode();
   }
 
-  function invoke(tool, payload = {}) {
+  function invoke(tool, payload = {}, options = {}) {
     if (disposed) {
       return Promise.reject(makeError('bridge.disposed', 'Bridge has been disposed', false));
     }
@@ -247,8 +251,12 @@ export function connect(
     if (preSize > MAX_BYTES) {
       return Promise.reject(makeError('bridge.too_large', `Message exceeds ${MAX_BYTES} bytes`, false));
     }
+    const timeoutMs =
+      options && typeof options === 'object' && Number.isFinite(options.timeoutMs)
+        ? options.timeoutMs
+        : INVOKE_TIMEOUT_MS;
     return new Promise((resolve, reject) => {
-      queue.push({ tool, arguments: payload, resolve, reject, retries: 0 });
+      queue.push({ tool, arguments: payload, timeoutMs, resolve, reject, retries: 0 });
       pump();
     });
   }

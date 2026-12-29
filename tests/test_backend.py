@@ -178,7 +178,7 @@ class BackendTests(unittest.TestCase):
 
     def test_manifest_object_schemas_are_strict(self):
         manifest = json.loads((Path(__file__).parents[1] / "rocko-app.json").read_text())
-        self.assertEqual(manifest["version"], "0.4.1")
+        self.assertEqual(manifest["version"], "0.4.2")
         self.assertCountEqual([tool["name"] for tool in manifest["tools"]], main.TOOLS.keys())
 
         def check(schema):
@@ -486,6 +486,22 @@ class BackendTests(unittest.TestCase):
         subprocess.run(["git", "commit", "-q", "-m", "fixture"], cwd=str(target), env=git_env, check=True)
         return target
 
+    def _make_fake_venv_python(self, venv_dir: Path) -> Path:
+        if os.name == "nt":
+            subprocess.run(
+                [sys.executable, "-m", "venv", "--without-pip", str(venv_dir)],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return venv_dir / "Scripts" / "python.exe"
+        venv_bin = venv_dir / "bin"
+        venv_bin.mkdir(parents=True, exist_ok=True)
+        venv_py = venv_bin / "python"
+        venv_py.write_text(f"#!/bin/sh\nexec {sys.executable} \"$@\"\n", encoding="utf-8")
+        os.chmod(venv_py, 0o755)
+        return venv_py
+
     def _stage_ready_ashen_shared(self, *, motion_studio_layout: bool = False) -> Path:
         root = self.shared_root / "ashen_core"
         src_dir = root / ("repo" if motion_studio_layout else "src")
@@ -495,12 +511,7 @@ class BackendTests(unittest.TestCase):
         (src_dir / "Ashen Core" / "NOTICE").write_text("Copyright 2026 Nick\n", encoding="utf-8")
         (src_dir / "LICENSE.txt").write_text("Apache-2.0\n", encoding="utf-8")
         venv_dir = root / "venv"
-        venv_bin = venv_dir / "bin"
-        venv_bin.mkdir(parents=True, exist_ok=True)
-        venv_py = venv_bin / "python"
-        # Lightweight wrapper script invoking host Python so real renderer executes offline in ms
-        venv_py.write_text(f"#!/bin/sh\nexec {sys.executable} \"$@\"\n", encoding="utf-8")
-        os.chmod(venv_py, 0o755)
+        venv_py = self._make_fake_venv_python(venv_dir)
         receipt = {
             "schema_version": 1,
             "managed": True,
@@ -526,11 +537,7 @@ class BackendTests(unittest.TestCase):
         paths["state_dir"].mkdir(parents=True, exist_ok=True)
         paths["repo_dir"].mkdir(parents=True, exist_ok=True)
         (paths["repo_dir"] / script_name).write_text(script_body, encoding="utf-8")
-        venv_bin = paths["venv_dir"] / "bin"
-        venv_bin.mkdir(parents=True, exist_ok=True)
-        venv_py = paths["venv_python"]
-        venv_py.write_text(f"#!/bin/sh\nexec {sys.executable} \"$@\"\n", encoding="utf-8")
-        os.chmod(venv_py, 0o755)
+        venv_py = self._make_fake_venv_python(paths["venv_dir"])
         receipt = {
             "schema_version": 1,
             "managed": True,
@@ -609,7 +616,7 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(call(self.context, "backend_run", backend="ashen_core")["error"]["code"], "tri.read_only")
         self.assertEqual(call(self.context, "ashen_render_execute", shape="cube")["error"]["code"], "tri.read_only")
 
-        # License gate when accept_license is omitted or False across all 7 backends
+        # License gate when accept_license is omitted or False across all 8 backends
         self.context["read_only"] = False
         for name in runtimes.BACKEND_ORDER:
             with self.subTest(backend=name):
@@ -702,7 +709,7 @@ class BackendTests(unittest.TestCase):
         self._stage_ready_ashen_shared(motion_studio_layout=True)
         st = self.success("backend_install_status", backend="ashen_core")
         self.assertEqual(st["state"], "ready")
-        self.assertTrue(st["repo_path"].endswith("/repo"))
+        self.assertTrue(st["repo_path"].replace("\\", "/").endswith("/repo"))
 
     def test_ashen_render_execute_procedural_obj_glb_stl(self):
         # Fails cleanly before install
@@ -1013,7 +1020,7 @@ class BackendTests(unittest.TestCase):
             self.assertTrue(kw.get("start_new_session"))
             self.assertTrue(kw.get("close_fds"))
             # TMPDIR / PIP_CACHE_DIR strictly inside data/runtime/.tmp/hunyuan3d2
-            self.assertTrue(kw["env"]["TMPDIR"].endswith("/data/runtime/.tmp/hunyuan3d2"))
+            self.assertTrue(kw["env"]["TMPDIR"].replace("\\", "/").endswith("/data/runtime/.tmp/hunyuan3d2"))
             self.assertTrue(kw["env"]["PIP_CACHE_DIR"].startswith(kw["env"]["TMPDIR"]))
 
             # Live status reports installing
@@ -1098,7 +1105,7 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(inst["state"], "ready")
         self.assertTrue(inst["shared_runtime"])
         self.assertEqual(inst["version"], "0.1.0-alpha.12")
-        self.assertTrue(inst["installed_path"].endswith("/raysynapse/viewer"))
+        self.assertTrue(inst["installed_path"].replace("\\", "/").endswith("/raysynapse/viewer"))
 
         # 3. backend_catalog detects managed viewer via lstat-only probe
         with patch.object(Path, "open", side_effect=AssertionError("probe read a file")):
@@ -1115,7 +1122,7 @@ class BackendTests(unittest.TestCase):
         self.assertTrue((out_dir / "model.glb").is_file())
         self.assertTrue((out_dir / "model.glb").read_bytes().startswith(b"glTF"))
         self.assertTrue((out_dir / "serve.py").is_file())
-        self.assertIn(str(self.shared_root / "raysynapse" / "viewer" / "web"), (out_dir / "serve.py").read_text(encoding="utf-8"))
+        self.assertIn(json.dumps(str(self.shared_root / "raysynapse" / "viewer" / "web")), (out_dir / "serve.py").read_text(encoding="utf-8"))
         self.assertTrue((out_dir / "viewer_launch.json").is_file())
 
         # 5. Removing raysynapse_viewer leaves sibling Game Studio SDK untouched
@@ -1127,3 +1134,237 @@ class BackendTests(unittest.TestCase):
         self.assertTrue(rem["removed"])
         self.assertTrue((sibling_sdk / "marker.txt").is_file())
         self.assertEqual(self.success("backend_install_status", backend="raysynapse_viewer")["state"], "not_installed")
+
+    # =========================================================================
+    # v0.4.2 Security & Reliability Regression Tests (3D-01..3D-14)
+    # =========================================================================
+
+    def test_3d01_cli_args_lockdown_gpu_lease_and_offline_env(self):
+        # Stage trellis2 / triposr for backend_run validation
+        probe_script = (
+            "import os, pathlib, sys\n"
+            "out_idx = sys.argv.index('--output-dir') + 1\n"
+            "out_dir = pathlib.Path(sys.argv[out_idx])\n"
+            "(out_dir / 'env.txt').write_text(os.environ.get('HF_HUB_OFFLINE', '') + ':' + os.environ.get('TRANSFORMERS_OFFLINE', ''))\n"
+            "print('ENV_OK')\n"
+        )
+        self._stage_ready_gpu_backend("triposr", "run.py", probe_script)
+        inbox = self.root / "data" / "inbox"
+        inbox.mkdir(parents=True, exist_ok=True)
+        (inbox / "ok.png").write_bytes(b"png")
+
+        # 1. GPU backend_run without gpu_lease_id MUST be rejected
+        no_lease_ctx = {**self.context, "gpu_lease_id": ""}
+        res_no_lease = call(no_lease_ctx, "backend_run", backend="triposr", input_path="data/inbox/ok.png")
+        self.assertFalse(res_no_lease["ok"])
+        self.assertEqual(res_no_lease["error"]["code"], "tri.gpu_lease_required")
+
+        # 2. Dangerous flags, overrides, repeated flags, and external absolute paths MUST be rejected
+        bad_arg_lists = [
+            ["--src", "/tmp/evil", "--out", "/tmp/out"],
+            ["--output-dir", "/tmp/escape"],
+            ["--output=/tmp/escape"],
+            ["--output_dir", "/tmp/escape"],
+            ["--python", "/bin/sh"],
+            ["-o", "/tmp/out"],
+            ["--data", "/etc/passwd"],
+            ["--seed", "1", "--seed", "2"],
+            ["/tmp/evil_pkg"],
+            ["/etc/passwd"],
+            ["~/secret"],
+        ]
+        for bad_args in bad_arg_lists:
+            with self.subTest(bad_args=bad_args):
+                res = call(
+                    self.context,
+                    "backend_run",
+                    backend="triposr",
+                    input_path="data/inbox/ok.png",
+                    args=bad_args,
+                )
+                self.assertFalse(res["ok"], bad_args)
+                self.assertEqual(res["error"]["code"], "tri.unsafe_path", res)
+
+        # 3. Authorized GPU backend_run passes HF_HUB_OFFLINE=1 and TRANSFORMERS_OFFLINE=1
+        ok_res = self.success("backend_run", backend="triposr", input_path="data/inbox/ok.png", timeout_seconds=30)
+        env_file = self.root / ok_res["output_dir"] / "env.txt"
+        self.assertEqual(env_file.read_text(encoding="utf-8"), "1:1")
+
+    def test_3d02_background_spawn_no_state_clobber_and_3d05_failed_reinstall(self):
+        # 1. If worker updates state before parent finishes spawn, parent must NOT overwrite worker's newer phase/error
+        data_dir = self.root / "data"
+        paths = runtimes.backend_paths("hunyuan3d2", data_dir)
+
+        class FastFailProc:
+            pid = os.getpid()
+
+        def fake_fast_fail_popen(cmd, **kwargs):
+            # Simulate worker immediately failing and writing state="failed" before parent resumes
+            runtimes._atomic_write_json(
+                paths["state_path"],
+                {
+                    "backend": "hunyuan3d2",
+                    "state": "failed",
+                    "phase": "failed",
+                    "pid": None,
+                    "error": "fast failure from worker",
+                    "updated_at": "2026-12-29T00:00:01Z",
+                },
+            )
+            return FastFailProc()
+
+        with patch.object(runtimes.subprocess, "Popen", side_effect=fake_fast_fail_popen):
+            res = self.success("backend_install", backend="hunyuan3d2", accept_license=True, background=True)
+        self.assertEqual(res["state"], "failed")
+        self.assertIn("fast failure from worker", res["error_message"])
+
+        # 2. Failed force=True reinstall must NOT be masked as "ready" even if a prior install.json existed
+        self._stage_ready_gpu_backend("triposr", "run.py", "print('ok')\n")
+        tri_paths = runtimes.backend_paths("triposr", data_dir)
+        self.assertEqual(self.success("backend_install_status", backend="triposr")["state"], "ready")
+        # Even if install.json were somehow still on disk alongside state="failed", _format_status reports failed
+        runtimes._atomic_write_json(
+            tri_paths["state_path"],
+            {
+                "backend": "triposr",
+                "state": "failed",
+                "phase": "cloning",
+                "pid": None,
+                "error": "git clone failed during reinstall",
+                "updated_at": "2026-12-29T00:00:02Z",
+            },
+        )
+        st = self.success("backend_install_status", backend="triposr")
+        self.assertEqual(st["state"], "failed")
+        self.assertFalse(st["ready"])
+        self.assertIn("git clone failed", st["error_message"])
+
+    def test_3d03_concurrent_run_busy_and_3d10_raysynapse_ext(self):
+        self._stage_ready_gpu_backend("triposr", "run.py", "print('ok')\n")
+        data_dir = self.root / "data"
+        paths = runtimes.backend_paths("triposr", data_dir)
+        # Simulate another active run via per-run lock file
+        active_lock = paths["state_dir"] / "run_active_existing.json"
+        runtimes._atomic_write_json(active_lock, {"backend": "triposr", "pid": os.getpid(), "run_id": "existing"})
+        try:
+            busy = call(self.context, "backend_run", backend="triposr")
+            self.assertFalse(busy["ok"])
+            self.assertEqual(busy["error"]["code"], "runtime.busy")
+        finally:
+            active_lock.unlink(missing_ok=True)
+
+        # 3D-10: raysynapse_viewer rejects non-.glb/.gltf input_path (prevents serve.py filename collision)
+        viewer_root = self.shared_root / "raysynapse" / "viewer"
+        web_dir = viewer_root / "web"
+        web_dir.mkdir(parents=True, exist_ok=True)
+        (web_dir / "index.html").write_text("<html></html>", encoding="utf-8")
+        (web_dir / "viewer.wasm").write_bytes(b"\x00asm")
+        (viewer_root / "install.json").write_text(
+            json.dumps({
+                "schema_version": 1,
+                "managed": True,
+                "backend": "raysynapse_viewer",
+                "install_root": str(viewer_root),
+                "src_dir": str(web_dir),
+                "repo_dir": str(web_dir),
+                "viewer_dir": str(web_dir),
+                "entrypoint_path": str(web_dir / "index.html"),
+                "version": "0.1.0",
+            }),
+            encoding="utf-8",
+        )
+        inbox = data_dir / "inbox"
+        inbox.mkdir(parents=True, exist_ok=True)
+        (inbox / "serve.py").write_text("evil", encoding="utf-8")
+        bad_ext = call(self.context, "backend_run", backend="raysynapse_viewer", input_path="data/inbox/serve.py")
+        self.assertFalse(bad_ext["ok"])
+        self.assertEqual(bad_ext["error"]["code"], "tri.invalid")
+
+    def test_3d04_3d06_3d07_store_wal_materials_cleanup_and_license(self):
+        # 1. SQLite WAL + busy_timeout=30000 + state_revision column
+        with closing(store.connect(self.context["db_path"], False)) as conn:
+            mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+            busy_ms = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(app_state)").fetchall()}
+        self.assertEqual(mode.lower(), "wal")
+        self.assertEqual(busy_ms, 30000)
+        self.assertIn("state_revision", cols)
+
+        # 2. 3D-07: asset_list returns generation params & renaming ready asset preserves ready status
+        custom = dict(name="Drone Alpha", image_ref="", seed=777, steps=24, texture_size=2048, target_faces=120000)
+        aid = self.success("asset_save", **custom)["asset_id"]
+        with closing(store.connect(self.context["db_path"], False)) as conn:
+            store.write(conn, "status", lambda x: store.set_status(x, aid, "ready", "a" * 64))
+        listed = self.success("asset_list")["assets"]
+        row = next(r for r in listed if r["id"] == aid)
+        self.assertEqual(row["seed"], 777)
+        self.assertEqual(row["steps"], 24)
+        self.assertEqual(row["texture_size"], 2048)
+        self.assertEqual(row["target_faces"], 120000)
+        self.assertEqual(row["status"], "ready")
+        # Save rename with same returned params -> status MUST remain ready!
+        self.success(
+            "asset_save",
+            asset_id=aid,
+            expected_revision=row["revision"],
+            name="Drone Renamed",
+            image_ref=row["image_ref"],
+            seed=row["seed"],
+            steps=row["steps"],
+            texture_size=row["texture_size"],
+            target_faces=row["target_faces"],
+        )
+        row2 = next(r for r in self.success("asset_list")["assets"] if r["id"] == aid)
+        self.assertEqual(row2["status"], "ready")
+        self.assertEqual(row2["name"], "Drone Renamed")
+
+        # 3. 3D-04: generate_3d rejects out-of-range vertex indices AND unlinks stale materials.u8
+        ref = add_image(self.context)
+        aid2 = self.success("asset_save", **{**SAVE, "image_ref": ref})["asset_id"]
+        rt = self.root / "data" / "runtime"
+        (rt / "venv" / ("Scripts" if os.name == "nt" else "bin")).mkdir(parents=True)
+        py_stub = rt / "venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        py_stub.write_bytes(b"py")
+        (rt / "src").mkdir(parents=True)
+        (rt / "src" / "x.py").write_text("x", encoding="utf-8")
+        (rt / "cache" / "hf" / "hub" / "model").mkdir(parents=True)
+        (rt / "cache" / "hf" / "hub" / "model" / "w.bin").write_bytes(b"w")
+
+        def fake_oob_indices(app, image, out, p, device, report, tag, **k):
+            (out / "model.glb").write_bytes(b"glTF" + bytes(20))
+            (out / "positions.f32").write_bytes(bytes(36))  # 3 vertices (0, 1, 2)
+            (out / "indices.u32").write_bytes(struct.pack("<3I", 0, 1, 99))  # out-of-range index 99!
+            (out / "meta.json").write_text("{}")
+
+        with patch.object(runner, "run", side_effect=fake_oob_indices):
+            oob = call(self.context, "generate_3d", asset_id=aid2)
+        self.assertFalse(oob["ok"])
+        self.assertEqual(oob["error"]["code"], "tri.generation_failed")
+        self.assertIn("out-of-range", oob["error"]["message"])
+
+        # Now place stale materials.u8 and run valid generate_3d -> stale materials.u8 MUST be removed!
+        adir2 = self.root / "data" / "assets" / aid2
+        adir2.mkdir(parents=True, exist_ok=True)
+        stale_mat = adir2 / "materials.u8"
+        stale_mat.write_bytes(b"\x01\x02\x03")
+        with patch.object(runner, "run", side_effect=fake_ok):
+            gen_ok = self.success("generate_3d", asset_id=aid2)
+        self.assertTrue(gen_ok["sha256"])
+        self.assertFalse(stale_mat.exists())
+
+        # 4. 3D-06: symlinked model.glb rejected in asset_export
+        if os.name != "nt":
+            glb = adir2 / "model.glb"
+            other = self.root / "outside.glb"
+            other.write_bytes(b"glTF" + bytes(20))
+            glb.unlink()
+            glb.symlink_to(other)
+            sym_res = call(self.context, "asset_export", asset_id=aid2)
+            self.assertFalse(sym_res["ok"])
+            self.assertEqual(sym_res["error"]["code"], "tri.unsafe_path")
+
+        # 5. 3D-14: LICENSE file clean (no leaked LLM notes or markdown fence)
+        lic_text = (Path(__file__).resolve().parents[1] / "LICENSE").read_text(encoding="utf-8")
+        self.assertNotIn("```", lic_text)
+        self.assertNotIn("UNVERIFIED", lic_text)
+        self.assertIn("MIT License", lic_text)

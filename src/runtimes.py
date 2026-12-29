@@ -1,14 +1,15 @@
 """Portable shared & app-local 3D backend runtime manager for Rocko 3D Studio.
 
 Manages 1-click installation, live status tracking, safe removal, and bounded
-isolated execution for 7 opt-in 3D backends:
-  - ashen_core  (shared portable runtime across 3D Studio & Motion Studio)
-  - trellis2    (installs into data/runtime/{src,venv,cache} for runner.py)
-  - triposr     (data/runtime/triposr/{repo,venv})
-  - unirig      (data/runtime/unirig/{repo,venv})
-  - hunyuan3d2  (data/runtime/hunyuan3d2/{repo,venv}, Tencent regional opt-in)
-  - hy_motion   (data/runtime/hy_motion/{repo,venv}, Tencent regional opt-in)
-  - nerfstudio  (data/runtime/nerfstudio/{repo,venv})
+isolated execution for 8 opt-in 3D backends:
+  - ashen_core         (shared portable runtime across 3D Studio & Motion Studio)
+  - raysynapse_viewer  (shared portable WebGPU model viewer)
+  - trellis2           (installs into data/runtime/{src,venv,cache} for runner.py)
+  - triposr            (data/runtime/triposr/{repo,venv})
+  - unirig             (data/runtime/unirig/{repo,venv})
+  - hunyuan3d2         (data/runtime/hunyuan3d2/{repo,venv}, Tencent regional opt-in)
+  - hy_motion          (data/runtime/hy_motion/{repo,venv}, Tencent regional opt-in)
+  - nerfstudio         (data/runtime/nerfstudio/{repo,venv})
 
 All caches, pip downloads, and temporary files stay strictly inside the
 portable runtime `.tmp` directory (never C: or `/mnt/c`).
@@ -16,6 +17,7 @@ portable runtime `.tmp` directory (never C: or `/mnt/c`).
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import fnmatch
 import hashlib
 import hmac
@@ -487,6 +489,18 @@ def _read_json_if_valid(path: Path) -> dict[str, Any] | None:
 def _is_pid_alive(pid: Any) -> bool:
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+            if handle:
+                exit_code = ctypes.c_ulong()
+                ok = ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+                ctypes.windll.kernel32.CloseHandle(handle)
+                return bool(ok and exit_code.value == 259)  # STILL_ACTIVE
+            return False
+        except Exception:
+            return False
     # Check Linux /proc/<pid>/stat first to avoid mistaking zombie processes for live ones
     proc_stat = Path(f"/proc/{pid}/stat")
     if proc_stat.is_file():
@@ -657,12 +671,22 @@ def _has_active_gpu_db_job(ctx: dict[str, Any]) -> bool:
 
 
 def _active_run_pid(paths: dict[str, Path]) -> int | None:
-    lock_data = _read_json_if_valid(paths["run_lock_path"])
-    if not lock_data:
-        return None
-    pid = lock_data.get("pid")
-    if _is_pid_alive(pid):
-        return int(pid)
+    lock_candidates: list[Path] = [paths["run_lock_path"]]
+    state_dir = paths["state_dir"]
+    if state_dir.is_dir():
+        lock_candidates.extend(sorted(state_dir.glob("run_active_*.json")))
+    for lock_path in lock_candidates:
+        lock_data = _read_json_if_valid(lock_path)
+        if not lock_data:
+            continue
+        pid = lock_data.get("pid")
+        if _is_pid_alive(pid):
+            return int(pid)
+        if lock_path != paths["run_lock_path"]:
+            try:
+                lock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
     return None
 
 
@@ -678,9 +702,67 @@ def _active_install_pid(paths: dict[str, Path]) -> int | None:
     return None
 
 
+@contextmanager
+def _install_spawn_lock(paths: dict[str, Path]):
+    """Advisory + atomic lockfile preventing concurrent spawn TOCTOU races."""
+    paths["state_dir"].mkdir(parents=True, exist_ok=True)
+    lock_path = validate_safe_path(paths["state_dir"] / "install_spawn.lock")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    acquired = False
+    deadline = time.monotonic() + 5.0
+    while True:
+        try:
+            fd = os.open(lock_path, flags, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"pid": os.getpid(), "ts": time.time()}))
+            acquired = True
+            break
+        except FileExistsError:
+            stale = _read_json_if_valid(lock_path)
+            stale_pid = stale.get("pid") if stale else None
+            if stale_pid and not _is_pid_alive(stale_pid):
+                try:
+                    lock_path.unlink(missing_ok=True)
+                    continue
+                except OSError:
+                    pass
+            if time.monotonic() >= deadline:
+                raise Fail("runtime.busy", "Another install spawn is already in progress; retry shortly")
+            time.sleep(0.05)
+    try:
+        yield lock_path
+    finally:
+        if acquired:
+            try:
+                lock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _rmtree_safe(path: Path) -> None:
+    def _handle_ro(func, target_path, _exc):
+        try:
+            os.chmod(target_path, stat.S_IWRITE | stat.S_IREAD)
+        except OSError:
+            pass
+        func(target_path)
+
+    shutil.rmtree(path, onexc=_handle_ro) if sys.version_info >= (3, 12) else shutil.rmtree(path, onerror=_handle_ro)
+
+
+def _stream_file_sha256(path: Path) -> tuple[int, str]:
+    h = hashlib.sha256()
+    total = 0
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            total += len(chunk)
+            h.update(chunk)
+    return total, h.hexdigest()
+
+
 def _resolve_host_python() -> str:
     resolved = Path(sys.executable).resolve()
-    if _is_c_drive_path(resolved) or not resolved.is_file():
+    if not resolved.is_file() or (os.name != "nt" and _is_c_drive_path(resolved)):
         raise Fail("runtime.python_unavailable", "Host Python interpreter path is invalid or on C:")
     return str(resolved)
 
@@ -690,7 +772,7 @@ def _find_git() -> str:
     if not raw:
         raise Fail("runtime.git_unavailable", "git is required to install 3D backends")
     resolved = Path(raw).resolve()
-    if _is_c_drive_path(resolved) or not resolved.is_file():
+    if not resolved.is_file() or (os.name != "nt" and _is_c_drive_path(resolved)):
         raise Fail("runtime.git_unavailable", "git binary path is unsafe or on C:")
     return str(resolved)
 
@@ -803,6 +885,10 @@ def _build_isolated_env(tmp_dir: Path, cache_dir: Path, *, extra_pythonpath: lis
         "PYTHONUNBUFFERED": "1",
         "LANG": "C.UTF-8",
     }
+    if os.name == "nt":
+        for win_key in ("SYSTEMROOT", "COMSPEC", "WINDIR", "PATHEXT"):
+            if win_key in os.environ:
+                env[win_key] = os.environ[win_key]
     if extra_pythonpath:
         env["PYTHONPATH"] = os.pathsep.join(str(p) for p in extra_pythonpath)
     return env
@@ -1104,7 +1190,7 @@ def _install_raysynapse_viewer_sync(
 
     with paths["log_path"].open("w", encoding="utf-8") as log_fh:
         log_fh.write(
-            f"=== Rocko 3D Studio v0.4.1 Installer: {meta['display_name']} (raysynapse_viewer) ===\n"
+            f"=== Rocko 3D Studio v0.4.2 Installer: {meta['display_name']} (raysynapse_viewer) ===\n"
             f"Releases API: {RAYSYNAPSE_RELEASES_API}\n"
             f"Install root: {paths['install_root']}\n"
         )
@@ -1262,7 +1348,7 @@ def run_install_sync(
 
     with paths["log_path"].open("w", encoding="utf-8") as log_fh:
         log_fh.write(
-            f"=== Rocko 3D Studio v0.4.0 Installer: {meta['display_name']} ({backend}) ===\n"
+            f"=== Rocko 3D Studio v0.4.2 Installer: {meta['display_name']} ({backend}) ===\n"
             f"Repo: {meta['git_url']}\n"
             f"Install root: {paths['install_root']}\n"
             f"Repo path: {paths['repo_dir']}\n"
@@ -1297,7 +1383,10 @@ def run_install_sync(
                 )
                 if rev.returncode == 0:
                     commit_sha = rev.stdout.strip()[:40]
-                shutil.rmtree(git_dir, ignore_errors=True)
+                try:
+                    _rmtree_safe(git_dir)
+                except OSError:
+                    shutil.rmtree(git_dir, ignore_errors=True)
 
             _check_tree_no_symlinks(staging_clone)
 
@@ -1500,7 +1589,7 @@ def run_install_sync(
             # Write non-empty managed entrypoint marker for legacy catalog probes (non-trellis2)
             if not meta["shared"] and backend != "trellis2":
                 ep_file = validate_safe_path(paths["state_dir"] / "entrypoint")
-                ep_file.write_text(f"# Managed by Rocko 3D Studio v0.4.0\nvenv_python={venv_python}\n", encoding="utf-8")
+                ep_file.write_text(f"# Managed by Rocko 3D Studio v0.4.2\nvenv_python={venv_python}\n", encoding="utf-8")
 
             log_fh.write(f"=== Install complete: {backend} ({receipt['version']}) ===\n")
             log_fh.flush()
@@ -1550,7 +1639,7 @@ def _format_status(backend: str, data_dir: Path, *, log_lines: int = 40) -> dict
             state = "ready"
             phase = "complete"
 
-    if state != "installing" and receipt is not None:
+    if state not in ("installing", "failed") and receipt is not None:
         state = "ready"
         phase = "complete"
         error_message = ""
@@ -1667,7 +1756,113 @@ def backend_install(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
     data_dir = validate_safe_path(Path(ctx["db_path"]).parent.parent / "data")
     paths = backend_paths(backend, data_dir)
 
-    # Guard against concurrent install
+    if background:
+        with _install_spawn_lock(paths):
+            # Guard against concurrent install under lock
+            active_pid = _active_install_pid(paths)
+            if active_pid is not None:
+                status = _format_status(backend, data_dir)
+                status["already_running"] = True
+                status["already_installed"] = False
+                return status
+
+            # Guard against active run when force=True
+            if force and _active_run_pid(paths) is not None:
+                raise Fail("runtime.busy", f"Cannot reinstall {backend} while a run job is active")
+
+            # Deduplicate if already installed & verified
+            existing_receipt, _ = read_verified_receipt(backend, data_dir)
+            if existing_receipt is not None and not force:
+                status = _format_status(backend, data_dir)
+                status["already_running"] = False
+                status["already_installed"] = True
+                return status
+
+            if force:
+                paths["receipt_path"].unlink(missing_ok=True)
+
+            paths["state_dir"].mkdir(parents=True, exist_ok=True)
+            paths["tmp_dir"].mkdir(parents=True, exist_ok=True)
+            worker_script = Path(__file__).resolve().with_name("backend_installer_worker.py")
+            if not worker_script.is_file():
+                raise Fail("tri.internal", "Missing backend_installer_worker.py")
+            host_py = _resolve_host_python()
+            started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            _atomic_write_json(
+                paths["state_path"],
+                {
+                    "backend": backend,
+                    "state": "installing",
+                    "phase": "starting",
+                    "pid": 0,
+                    "started_at": started_at,
+                    "updated_at": started_at,
+                    "install_path": str(paths["install_root"]),
+                    "repo_path": str(paths["repo_dir"]),
+                    "venv_dir": str(paths["venv_dir"]),
+                    "shared_runtime": bool(meta["shared"]),
+                    "reuse_system_torch": bool(reuse_system_torch) if meta["gpu"] else False,
+                    "error": "",
+                },
+            )
+            worker_env = _build_isolated_env(paths["tmp_dir"], paths["cache_dir"])
+            if os.environ.get("ROCKO_SHARED_RUNTIMES_DIR"):
+                worker_env["ROCKO_SHARED_RUNTIMES_DIR"] = os.environ["ROCKO_SHARED_RUNTIMES_DIR"]
+            cmd = [
+                host_py,
+                str(worker_script),
+                "--backend",
+                backend,
+                "--data-dir",
+                str(data_dir),
+                "--timeout",
+                str(timeout_seconds),
+            ]
+            if reuse_system_torch:
+                cmd.append("--reuse-system-torch")
+            popen_kwargs: dict[str, Any] = {
+                "cwd": str(paths["state_dir"]),
+                "env": worker_env,
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+                "close_fds": True,
+                "start_new_session": True,
+            }
+            proc = subprocess.Popen(cmd, **popen_kwargs)
+            # Only fill in pid if the worker hasn't already transitioned past starting
+            current_state = _read_json_if_valid(paths["state_path"])
+            if (
+                current_state is None
+                or (
+                    current_state.get("state") == "installing"
+                    and current_state.get("phase") == "starting"
+                    and current_state.get("pid") in (0, None)
+                )
+            ):
+                _atomic_write_json(
+                    paths["state_path"],
+                    {
+                        "backend": backend,
+                        "state": "installing",
+                        "phase": "starting",
+                        "pid": proc.pid,
+                        "started_at": started_at,
+                        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                        "install_path": str(paths["install_root"]),
+                        "repo_path": str(paths["repo_dir"]),
+                        "venv_dir": str(paths["venv_dir"]),
+                        "shared_runtime": bool(meta["shared"]),
+                        "reuse_system_torch": bool(reuse_system_torch) if meta["gpu"] else False,
+                        "error": "",
+                    },
+                )
+        status = _format_status(backend, data_dir)
+        status["already_running"] = False
+        status["already_installed"] = False
+        return status
+
+    # Synchronous install path
     active_pid = _active_install_pid(paths)
     if active_pid is not None:
         status = _format_status(backend, data_dir)
@@ -1675,11 +1870,9 @@ def backend_install(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         status["already_installed"] = False
         return status
 
-    # Guard against active run when force=True
     if force and _active_run_pid(paths) is not None:
         raise Fail("runtime.busy", f"Cannot reinstall {backend} while a run job is active")
 
-    # Deduplicate if already installed & verified
     existing_receipt, _ = read_verified_receipt(backend, data_dir)
     if existing_receipt is not None and not force:
         status = _format_status(backend, data_dir)
@@ -1687,78 +1880,8 @@ def backend_install(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         status["already_installed"] = True
         return status
 
-    if background:
-        paths["state_dir"].mkdir(parents=True, exist_ok=True)
-        paths["tmp_dir"].mkdir(parents=True, exist_ok=True)
-        worker_script = Path(__file__).resolve().with_name("backend_installer_worker.py")
-        if not worker_script.is_file():
-            raise Fail("tri.internal", "Missing backend_installer_worker.py")
-        host_py = _resolve_host_python()
-        started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        _atomic_write_json(
-            paths["state_path"],
-            {
-                "backend": backend,
-                "state": "installing",
-                "phase": "starting",
-                "pid": 0,
-                "started_at": started_at,
-                "updated_at": started_at,
-                "install_path": str(paths["install_root"]),
-                "repo_path": str(paths["repo_dir"]),
-                "venv_dir": str(paths["venv_dir"]),
-                "shared_runtime": bool(meta["shared"]),
-                "reuse_system_torch": bool(reuse_system_torch) if meta["gpu"] else False,
-                "error": "",
-            },
-        )
-        worker_env = _build_isolated_env(paths["tmp_dir"], paths["cache_dir"])
-        if os.environ.get("ROCKO_SHARED_RUNTIMES_DIR"):
-            worker_env["ROCKO_SHARED_RUNTIMES_DIR"] = os.environ["ROCKO_SHARED_RUNTIMES_DIR"]
-        cmd = [
-            host_py,
-            str(worker_script),
-            "--backend",
-            backend,
-            "--data-dir",
-            str(data_dir),
-            "--timeout",
-            str(timeout_seconds),
-        ]
-        if reuse_system_torch:
-            cmd.append("--reuse-system-torch")
-        with paths["log_path"].open("wb") as log_out:
-            proc = subprocess.Popen(
-                cmd,
-                cwd=str(paths["state_dir"]),
-                env=worker_env,
-                stdin=subprocess.DEVNULL,
-                stdout=log_out,
-                stderr=subprocess.STDOUT,
-                close_fds=True,
-                start_new_session=True,
-            )
-        _atomic_write_json(
-            paths["state_path"],
-            {
-                "backend": backend,
-                "state": "installing",
-                "phase": "starting",
-                "pid": proc.pid,
-                "started_at": started_at,
-                "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                "install_path": str(paths["install_root"]),
-                "repo_path": str(paths["repo_dir"]),
-                "venv_dir": str(paths["venv_dir"]),
-                "shared_runtime": bool(meta["shared"]),
-                "reuse_system_torch": bool(reuse_system_torch) if meta["gpu"] else False,
-                "error": "",
-            },
-        )
-        status = _format_status(backend, data_dir)
-        status["already_running"] = False
-        status["already_installed"] = False
-        return status
+    if force:
+        paths["receipt_path"].unlink(missing_ok=True)
 
     run_install_sync(
         backend,
@@ -1809,7 +1932,7 @@ def backend_remove(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
             safe_t = validate_safe_path(target)
             if safe_t.parent != rt_dir:
                 raise Fail("tri.unsafe_path", "Refusing to remove unexpected runtime directory")
-            shutil.rmtree(safe_t)
+            _rmtree_safe(safe_t)
             removed_paths.append(str(safe_t))
     else:
         target = paths["install_root"]
@@ -1832,7 +1955,7 @@ def backend_remove(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
                 "runtime.unmanaged",
                 f"Refusing to remove '{safe_t}' because it lacks a managed install receipt or state file",
             )
-        shutil.rmtree(safe_t)
+        _rmtree_safe(safe_t)
         removed_paths.append(str(safe_t))
 
     warning = ""
@@ -1869,17 +1992,65 @@ def _validate_run_input_path(rel: str, data_dir: Path) -> Path:
     return target
 
 
-def _validate_cli_args(args: Any) -> list[str]:
+_RESERVED_CLI_FLAGS = frozenset({
+    "--src", "--out", "--output", "--output-dir", "--output_dir",
+    "--image", "--input", "--input-path", "--input_path", "--data",
+    "--python", "--venv", "--cache", "--cache-dir", "--cache_dir",
+    "--model-dir", "--model_dir", "--config", "--log", "--log-dir", "--log_dir",
+    "-o", "-i", "-c", "-m",
+})
+
+
+def _looks_like_external_path(value: str) -> bool:
+    if not value:
+        return False
+    if value.startswith(("/", "\\", "~")):
+        return True
+    if re.match(r"^[A-Za-z]:", value):
+        return True
+    if ".." in re.split(r"[/\\]+", value):
+        return True
+    return False
+
+
+def _validate_cli_args(args: Any, *, data_dir: Path | None = None) -> list[str]:
     if args is None:
         return []
     if not isinstance(args, list) or len(args) > 24:
         raise Fail("tri.invalid", "args must be an array of up to 24 strings")
     cleaned: list[str] = []
+    seen_flags: set[str] = set()
+    data_resolved = data_dir.resolve() if data_dir is not None else None
     for item in args:
         if not isinstance(item, str) or not item or len(item) > 200:
             raise Fail("tri.invalid", "Each args entry must be a non-empty string up to 200 chars")
-        if "\x00" in item or _is_c_drive_string(item) or ".." in re.split(r"[/\\]+", item):
+        if any(ord(ch) < 32 for ch in item) or "\x00" in item or _is_c_drive_string(item):
             raise Fail("tri.unsafe_path", f"Unsafe CLI argument rejected: {item!r}")
+        if ".." in re.split(r"[/\\]+", item):
+            raise Fail("tri.unsafe_path", f"Unsafe CLI argument rejected: {item!r}")
+        if item.startswith("-"):
+            flag_part, sep, val_part = item.partition("=")
+            flag_norm = flag_part.lower()
+            if flag_norm in _RESERVED_CLI_FLAGS:
+                raise Fail("tri.unsafe_path", f"Reserved CLI flag rejected: {flag_part!r}")
+            if flag_norm in seen_flags:
+                raise Fail("tri.unsafe_path", f"Repeated CLI flag rejected: {flag_part!r}")
+            seen_flags.add(flag_norm)
+            if sep and _looks_like_external_path(val_part):
+                raise Fail("tri.unsafe_path", f"Unsafe path in CLI flag rejected: {item!r}")
+        else:
+            if _looks_like_external_path(item):
+                # Allow strictly inside data_dir ONLY if explicitly resolved under data_dir and no symlinks
+                allowed_inside = False
+                if data_resolved is not None:
+                    try:
+                        cand = Path(item)
+                        if cand.is_absolute() and not cand.is_symlink() and cand.resolve().is_relative_to(data_resolved):
+                            allowed_inside = True
+                    except OSError:
+                        allowed_inside = False
+                if not allowed_inside:
+                    raise Fail("tri.unsafe_path", f"Absolute or external path in args rejected: {item!r}")
         cleaned.append(item)
     return cleaned
 
@@ -2087,13 +2258,22 @@ def backend_run(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         )
     if _active_install_pid(paths) is not None:
         raise Fail("runtime.busy", f"Backend '{backend}' is currently installing; wait until ready")
+    active_run = _active_run_pid(paths)
+    if active_run is not None:
+        raise Fail("runtime.busy", f"Backend '{backend}' already has an active run job (pid {active_run})")
+    if meta["gpu"] and not ctx.get("gpu_lease_id"):
+        raise Fail(
+            "tri.gpu_lease_required",
+            f"Running GPU backend '{backend}' requires an active gpu_lease_id",
+            backend=backend,
+        )
 
     input_rel = a.get("input_path")
     input_abs = _validate_run_input_path(input_rel, data_dir) if input_rel else None
     prompt = a.get("prompt", "")
     if not isinstance(prompt, str) or len(prompt) > 2000:
         raise Fail("tri.invalid", "prompt must be a string up to 2000 characters")
-    extra_args = _validate_cli_args(a.get("args"))
+    extra_args = _validate_cli_args(a.get("args"), data_dir=data_dir)
     timeout_seconds = a.get("timeout_seconds", DEFAULT_RUN_TIMEOUT)
     if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, int) or not 5 <= timeout_seconds <= MAX_TIMEOUT:
         raise Fail("tri.invalid", f"timeout_seconds must be an integer in 5..{MAX_TIMEOUT}")
@@ -2117,6 +2297,8 @@ def backend_run(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         # serve static viewer assets (index.html, viewer.wasm, viewer.data, etc.) directly from shared repo_dir!
         staged_model_name = "model.glb"
         if input_abs is not None:
+            if input_abs.suffix.lower() not in (".glb", ".gltf"):
+                raise Fail("tri.invalid", "RaySynapse viewer input_path must be a .glb or .gltf file")
             staged_model_name = input_abs.name
             shutil.copy2(input_abs, out_dir / staged_model_name)
         else:
@@ -2125,8 +2307,7 @@ def backend_run(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
             (out_dir / staged_model_name).write_bytes(_factory.encode_glb(pts, faces, face_materials=face_mats))
 
         model_path = out_dir / staged_model_name
-        model_bytes = model_path.read_bytes()
-        model_sha = hashlib.sha256(model_bytes).hexdigest()
+        model_size, model_sha = _stream_file_sha256(model_path)
 
         serve_py = (
             "#!/usr/bin/env python3\n"
@@ -2179,7 +2360,7 @@ def backend_run(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
             "version": str(receipt.get("version") or ""),
             "shared_viewer_dir": str(repo_dir),
             "staged_model": f"data/runs/raysynapse_viewer/{run_id}/{staged_model_name}",
-            "staged_model_bytes": len(model_bytes),
+            "staged_model_bytes": model_size,
             "staged_model_sha256": model_sha,
             "zero_copy_viewer": True,
             "serve_command": f"python3 {serve_path} 8080",
@@ -2208,7 +2389,7 @@ def backend_run(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         elapsed = round(time.monotonic() - started, 3)
         stdout_text = (
             f"Staged RaySynapse WebGPU Viewer v{receipt.get('version') or ''} launcher (zero-copy shared: {repo_dir}) + "
-            f"{staged_model_name} ({len(model_bytes)} bytes) at data/runs/raysynapse_viewer/{run_id}\n"
+            f"{staged_model_name} ({model_size} bytes) at data/runs/raysynapse_viewer/{run_id}\n"
             f"Serve: python3 {serve_path} 8080"
         )
         stderr_text = (proc.stderr or "")[:MAX_RUN_STDOUT_CHARS]
@@ -2226,12 +2407,12 @@ def backend_run(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         artifacts: list[dict[str, Any]] = []
         for fpath in priority_paths:
             if fpath.is_file() and not _is_symlink_or_junction(fpath):
-                raw_b = fpath.read_bytes()
+                fsize, fsha = _stream_file_sha256(fpath)
                 artifacts.append(
                     {
                         "relative_path": fpath.relative_to(app_dir).as_posix(),
-                        "bytes": len(raw_b),
-                        "sha256": hashlib.sha256(raw_b).hexdigest(),
+                        "bytes": fsize,
+                        "sha256": fsha,
                     }
                 )
         return {
@@ -2260,6 +2441,8 @@ def backend_run(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
     py_roots = _discover_ashen_python_roots(repo_dir) if backend == "ashen_core" else [repo_dir]
     env = _build_isolated_env(paths["tmp_dir"], paths["cache_dir"], extra_pythonpath=py_roots)
     env["PYTHONNOUSERSITE"] = "1"
+    env["HF_HUB_OFFLINE"] = "1"
+    env["TRANSFORMERS_OFFLINE"] = "1"
     if ctx.get("gpu_device") is not None:
         env["CUDA_VISIBLE_DEVICES"] = str(ctx["gpu_device"]).removeprefix("cuda:")
     elif os.environ.get("CUDA_VISIBLE_DEVICES") is not None:
@@ -2267,18 +2450,20 @@ def backend_run(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
 
     started = time.monotonic()
     paths["state_dir"].mkdir(parents=True, exist_ok=True)
-    proc = subprocess.Popen(
-        cmd,
+    run_lock_file = validate_safe_path(paths["state_dir"] / f"run_active_{run_id}.json")
+    popen_kwargs = dict(
         cwd=str(out_dir),
         env=env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        start_new_session=True,
     )
+    if os.name != "nt":
+        popen_kwargs["start_new_session"] = True
+    proc = subprocess.Popen(cmd, **popen_kwargs)
     _atomic_write_json(
-        paths["run_lock_path"],
+        run_lock_file,
         {
             "backend": backend,
             "pid": proc.pid,
@@ -2307,7 +2492,7 @@ def backend_run(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
                     stream.close()
                 except OSError:
                     pass
-        paths["run_lock_path"].unlink(missing_ok=True)
+        run_lock_file.unlink(missing_ok=True)
 
     elapsed = round(time.monotonic() - started, 3)
     combined_log = f"$ {' '.join(cmd)}\n\n--- STDOUT ---\n{stdout or ''}\n\n--- STDERR ---\n{stderr or ''}\n"
@@ -2333,12 +2518,12 @@ def backend_run(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         if fpath == log_path or fpath.name == "render_spec.json":
             continue
         if fpath.is_file() and not _is_symlink_or_junction(fpath):
-            raw_bytes = fpath.read_bytes()
+            fsize, fsha = _stream_file_sha256(fpath)
             artifacts.append(
                 {
                     "relative_path": fpath.relative_to(app_dir).as_posix(),
-                    "bytes": len(raw_bytes),
-                    "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+                    "bytes": fsize,
+                    "sha256": fsha,
                 }
             )
             if len(artifacts) >= 20:

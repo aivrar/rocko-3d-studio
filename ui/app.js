@@ -36,14 +36,25 @@ function banner(msg, danger = false) {
   el.hidden = !msg;
 }
 
-async function api(tool, payload = {}) {
-  const raw = await host.invoke(tool, payload);
+async function api(tool, payload = {}, options = {}) {
+  const raw = await host.invoke(tool, payload, options);
   const res =
     raw && typeof raw === 'object' && raw.result && typeof raw.result === 'object' && !Array.isArray(raw.result)
       ? raw.result
       : raw;
   if (res && res.ok === false) throw new Error(res.error?.message || res.error?.code || 'Error');
   return res;
+}
+
+function syncInspectorFields(asset) {
+  if (!asset) return;
+  $('a-name').value = asset.name || '';
+  $('a-img').value = asset.image_ref || '';
+  if (Number.isFinite(asset.seed)) $('a-seed').value = String(asset.seed);
+  if (Number.isFinite(asset.steps)) $('a-steps').value = String(asset.steps);
+  if (Number.isFinite(asset.texture_size)) $('a-tex').value = String(asset.texture_size);
+  if (Number.isFinite(asset.target_faces)) $('a-faces').value = String(asset.target_faces);
+  $('vp-label').textContent = asset.name || 'Studio Turntable Viewport';
 }
 
 function updateMaterialSwatches(usedIds) {
@@ -126,10 +137,14 @@ async function fetchMeshPart(assetId, part) {
       chunks.push(bytes);
       total += bytes.length;
     }
+    const prevOff = off;
     off = r.next_offset;
     vCount = r.vertex_count || vCount;
     tCount = r.triangle_count || tCount;
     if (r.done) break;
+    if (!(off > prevOff)) {
+      throw new Error(`Preview mesh offset stalled for ${part} at ${prevOff}`);
+    }
   }
   const merged = new Uint8Array(total);
   let p = 0;
@@ -250,7 +265,7 @@ async function triggerAshenRender({ width = 1280, height = 720, samples = 1, sou
     payload.shape = 'valkyrie_drone';
     payload.size = 2;
   }
-  const result = await api('ashen_render_execute', payload);
+  const result = await api('ashen_render_execute', payload, { timeoutMs: 320000 });
   const outEl = $('ashen-render-out');
   if (outEl) outEl.textContent = JSON.stringify(result, null, 2);
   banner(
@@ -269,13 +284,14 @@ async function refresh() {
   // Preserve current selection or auto-select the top showcase/ready asset
   if (selected) {
     const updated = assets.find((a) => a.id === selected.id);
-    if (updated) selected = updated;
+    if (updated) {
+      selected = updated;
+      syncInspectorFields(selected);
+    }
   }
   if (!selected && assets.length > 0) {
     selected = assets.find((a) => a.status === 'ready') || assets[0];
-    $('a-name').value = selected.name;
-    $('a-img').value = selected.image_ref || '';
-    $('vp-label').textContent = selected.name;
+    syncInspectorFields(selected);
   }
   renderAssets();
 
@@ -402,7 +418,7 @@ function renderBackendsPanel() {
           reuse_system_torch: torchCb ? Boolean(torchCb.checked) : false,
           force: b.state === 'ready' || b.state === 'failed',
           background: true,
-        });
+        }, { timeoutMs: 300000 });
         setDrawerNotice(
           `${b.display_name || b.backend}: ${res.state} (${res.phase || 'active'})${res.pid ? ` · pid ${res.pid}` : ''}.`
         );
@@ -467,7 +483,7 @@ function renderBackendsPanel() {
           if (selected && selected.status === 'ready') {
             payload.input_path = `data/assets/${selected.id}/model.glb`;
           }
-          const res = await api('backend_run', payload);
+          const res = await api('backend_run', payload, { timeoutMs: 120000 });
           setDrawerNotice(`Staged RaySynapse WebGPU Viewer at ${res.output_dir}. ${res.stdout || ''}`);
           banner(`Staged RaySynapse WebGPU Viewer at ${res.output_dir}.`);
         } catch (err) {
@@ -528,9 +544,7 @@ function renderAssets() {
     row.append(l, b);
     row.addEventListener('click', () => {
       selected = a;
-      $('a-name').value = a.name;
-      $('a-img').value = a.image_ref || '';
-      $('vp-label').textContent = a.name;
+      syncInspectorFields(a);
       renderAssets();
       if (a.status === 'ready') {
         loadPreviewMesh({ silent: true, resetCamera: true });
@@ -717,7 +731,10 @@ for (const form of document.querySelectorAll('.factory form')) {
     button.disabled = true;
     output.textContent = 'Working…';
     try {
-      const result = await api(tool, payload);
+      const opts = tool === 'backend_run'
+        ? { timeoutMs: Math.max(120000, ((Number(payload.timeout_seconds) || 300) + 30) * 1000) }
+        : {};
+      const result = await api(tool, payload, opts);
       if (tool === 'procedural_3d_generate' && result.relative_path && result.format === 'obj') {
         $('repair-path').value = result.relative_path;
         if ($('ashen-mesh-path')) $('ashen-mesh-path').value = result.relative_path;

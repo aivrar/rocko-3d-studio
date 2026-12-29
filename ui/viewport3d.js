@@ -172,16 +172,23 @@ function prepareGeometry(rawPositions, rawIndices, rawMaterials) {
   const fallbackTris = new Array(tCount);
 
   for (let f = 0; f < tCount; f += 1) {
+    const ia = rawIndices[f * 3];
+    const ib = rawIndices[f * 3 + 1];
+    const ic = rawIndices[f * 3 + 2];
+    if (ia >= vCount || ib >= vCount || ic >= vCount) {
+      fallbackTris[f] = null;
+      continue;
+    }
     const fnx = faceNormals[f * 3], fny = faceNormals[f * 3 + 1], fnz = faceNormals[f * 3 + 2];
     const matId = hasMat ? rawMaterials[f] : -1;
     const mat = (matId >= 0 && matId < MATERIAL_PALETTE.length) ? MATERIAL_PALETTE[matId] : DEFAULT_MAT;
     if (matId >= 0 && matId < MATERIAL_PALETTE.length) usedMatIds.add(matId);
 
-    const triIdx = [rawIndices[f * 3], rawIndices[f * 3 + 1], rawIndices[f * 3 + 2]];
+    const triIdx = [ia, ib, ic];
     fallbackTris[f] = {
-      a: triIdx[0],
-      b: triIdx[1],
-      c: triIdx[2],
+      a: ia,
+      b: ib,
+      c: ic,
       n: [fnx, fny, fnz],
       mat,
     };
@@ -1145,6 +1152,7 @@ export class StudioViewport3D {
     const tris = [];
     for (let f = 0; f < this.geom.fallbackTris.length; f += 1) {
       const t = this.geom.fallbackTris[f];
+      if (!t) continue;
       const pa = pts[t.a], pb = pts[t.b], pc = pts[t.c];
       if (!pa || !pb || !pc) continue;
       // Screen-space backface cull
