@@ -1,8 +1,8 @@
-# 3D Studio 0.4.1 tool guide
+# 3D Studio 0.4.3 tool guide
 
 ## 1-Click 3D Backends & Live Execution
 
-Rocko 3D Studio `v0.4.1` supports **1-click installation, live install progress, safe removal, and live execution** for 8 opt-in 3D backends — with all caches, `PIP_CACHE_DIR`, and `TMPDIR` strictly confined inside portable runtime `.tmp` directories (never C: or `/mnt/c`).
+Rocko 3D Studio `v0.4.3` supports **1-click installation, live install progress, safe removal, and live execution** for 8 opt-in 3D backends — with all caches, `PIP_CACHE_DIR`, and `TMPDIR` strictly confined inside portable runtime `.tmp` directories (never C: or `/mnt/c`).
 
 | Backend | Repo | License & Notes | Runtime Location |
 | --- | --- | --- | --- |

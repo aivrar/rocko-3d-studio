@@ -49,7 +49,7 @@ def write_preview(out, limit=8000):
 
 
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(allow_abbrev=False)
     for k in ("src", "image", "out"):
         ap.add_argument("--" + k, required=True)
     for k in ("seed", "steps", "texture-size", "target-faces"):

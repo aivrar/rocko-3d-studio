@@ -9,9 +9,11 @@ let assets = [];
 let selected = null;
 let loadedAssetId = null;
 let loadingPreview = false;
+let inspectorDirty = false;
 let backendStatuses = [];
 let sharedRuntimesDir = '';
 let statusPollTimer = null;
+const INSPECTOR_FIELD_IDS = ['a-name', 'a-img', 'a-seed', 'a-steps', 'a-tex', 'a-faces'];
 const licenseAcceptedMap = new Map();
 const reuseTorchMap = new Map();
 
@@ -46,8 +48,9 @@ async function api(tool, payload = {}, options = {}) {
   return res;
 }
 
-function syncInspectorFields(asset) {
+function syncInspectorFields(asset, { force = false } = {}) {
   if (!asset) return;
+  if (inspectorDirty && !force) return;
   $('a-name').value = asset.name || '';
   $('a-img').value = asset.image_ref || '';
   if (Number.isFinite(asset.seed)) $('a-seed').value = String(asset.seed);
@@ -55,6 +58,7 @@ function syncInspectorFields(asset) {
   if (Number.isFinite(asset.texture_size)) $('a-tex').value = String(asset.texture_size);
   if (Number.isFinite(asset.target_faces)) $('a-faces').value = String(asset.target_faces);
   $('vp-label').textContent = asset.name || 'Studio Turntable Viewport';
+  inspectorDirty = false;
 }
 
 function updateMaterialSwatches(usedIds) {
@@ -277,7 +281,7 @@ async function triggerAshenRender({ width = 1280, height = 720, samples = 1, sou
   return result;
 }
 
-async function refresh() {
+async function refresh({ preserveDirty = false } = {}) {
   const [aR] = await Promise.all([api('asset_list'), refreshBackends({ silent: true })]);
   assets = aR.assets || [];
 
@@ -286,12 +290,14 @@ async function refresh() {
     const updated = assets.find((a) => a.id === selected.id);
     if (updated) {
       selected = updated;
-      syncInspectorFields(selected);
+      if (!(preserveDirty && inspectorDirty)) {
+        syncInspectorFields(selected, { force: !preserveDirty });
+      }
     }
   }
-  if (!selected && assets.length > 0) {
+  if (!selected && !(preserveDirty && inspectorDirty) && assets.length > 0) {
     selected = assets.find((a) => a.status === 'ready') || assets[0];
-    syncInspectorFields(selected);
+    syncInspectorFields(selected, { force: !preserveDirty });
   }
   renderAssets();
 
@@ -544,7 +550,8 @@ function renderAssets() {
     row.append(l, b);
     row.addEventListener('click', () => {
       selected = a;
-      syncInspectorFields(a);
+      inspectorDirty = false;
+      syncInspectorFields(a, { force: true });
       renderAssets();
       if (a.status === 'ready') {
         loadPreviewMesh({ silent: true, resetCamera: true });
@@ -600,8 +607,19 @@ $('btn-spin').addEventListener('click', () => {
   $('btn-spin').classList.toggle('active', next);
 });
 
+for (const fieldId of INSPECTOR_FIELD_IDS) {
+  const fieldEl = $(fieldId);
+  if (!fieldEl) continue;
+  const markDirty = () => { inspectorDirty = true; };
+  fieldEl.addEventListener('input', markDirty);
+  fieldEl.addEventListener('change', markDirty);
+}
+
 $('btn-load-mesh').addEventListener('click', () => loadPreviewMesh({ silent: false, resetCamera: true }));
-$('btn-refresh').addEventListener('click', () => refresh().catch((e) => banner(e.message, true)));
+$('btn-refresh').addEventListener('click', () => {
+  inspectorDirty = false;
+  refresh().catch((e) => banner(e.message, true));
+});
 $('btn-runtime').addEventListener('click', () => {
   $('drawer-rt').hidden = false;
   refreshBackends().catch((e) => setDrawerNotice(e.message, true));
@@ -621,6 +639,7 @@ $('btn-ashen-quick').addEventListener('click', async () => {
 });
 $('btn-new').addEventListener('click', () => {
   selected = null;
+  inspectorDirty = true;
   $('a-name').value = '';
   $('a-img').value = '';
   renderAssets();
@@ -642,6 +661,7 @@ $('btn-save').addEventListener('click', async () => {
     }
     const r = await api('asset_save', payload);
     selected = { ...(selected || {}), ...payload, id: r.asset_id, revision: r.revision };
+    inspectorDirty = false;
     banner(`Saved 3D asset ${r.asset_id} (rev ${r.revision}).`);
     await refresh();
   } catch (e) {
@@ -679,7 +699,7 @@ $('btn-export').addEventListener('click', async () => {
 
 host = connect(APP_ID, {
   onInit: () => refresh().catch((e) => banner(e.message, true)),
-  onState: () => refresh().catch(() => {}),
+  onState: () => refresh({ preserveDirty: true }).catch(() => {}),
 });
 
 for (const form of document.querySelectorAll('.factory form')) {

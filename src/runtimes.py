@@ -91,7 +91,7 @@ MAX_VIEWER_DOWNLOAD_BYTES = 256 * 1024 * 1024
 MAX_VIEWER_EXTRACTED_BYTES = 512 * 1024 * 1024
 MAX_VIEWER_EXTRACTED_FILES = 10_000
 MAX_METADATA_BYTES = 4 * 1024 * 1024
-VIEWER_USER_AGENT = "Rocko3DStudio/0.4.1"
+VIEWER_USER_AGENT = "Rocko3DStudio/0.4.3"
 
 INSTALLABLE_BACKENDS: dict[str, dict[str, Any]] = {
     "ashen_core": {
@@ -704,9 +704,10 @@ def _active_install_pid(paths: dict[str, Path]) -> int | None:
 
 @contextmanager
 def _install_spawn_lock(paths: dict[str, Path]):
-    """Advisory + atomic lockfile preventing concurrent spawn TOCTOU races."""
-    paths["state_dir"].mkdir(parents=True, exist_ok=True)
-    lock_path = validate_safe_path(paths["state_dir"] / "install_spawn.lock")
+    """Advisory + atomic lockfile preventing concurrent install/remove TOCTOU races."""
+    lock_dir = validate_safe_path(paths["tmp_dir"])
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = validate_safe_path(lock_dir / "install_spawn.lock")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     acquired = False
     deadline = time.monotonic() + 5.0
@@ -1190,7 +1191,7 @@ def _install_raysynapse_viewer_sync(
 
     with paths["log_path"].open("w", encoding="utf-8") as log_fh:
         log_fh.write(
-            f"=== Rocko 3D Studio v0.4.2 Installer: {meta['display_name']} (raysynapse_viewer) ===\n"
+            f"=== Rocko 3D Studio v0.4.3 Installer: {meta['display_name']} (raysynapse_viewer) ===\n"
             f"Releases API: {RAYSYNAPSE_RELEASES_API}\n"
             f"Install root: {paths['install_root']}\n"
         )
@@ -1348,7 +1349,7 @@ def run_install_sync(
 
     with paths["log_path"].open("w", encoding="utf-8") as log_fh:
         log_fh.write(
-            f"=== Rocko 3D Studio v0.4.2 Installer: {meta['display_name']} ({backend}) ===\n"
+            f"=== Rocko 3D Studio v0.4.3 Installer: {meta['display_name']} ({backend}) ===\n"
             f"Repo: {meta['git_url']}\n"
             f"Install root: {paths['install_root']}\n"
             f"Repo path: {paths['repo_dir']}\n"
@@ -1479,9 +1480,12 @@ def run_install_sync(
                             label=f"pip install {backend} requirements.txt",
                         )
                 elif (paths["repo_dir"] / "pyproject.toml").is_file() or (paths["repo_dir"] / "setup.py").is_file():
-                    editable_cmd = [*pip_base]
+                    editable_cmd = [*pip_base, "--upgrade-strategy", "only-if-needed"]
                     if has_system_torch:
-                        editable_cmd.append("--no-deps")
+                        log_fh.write(
+                            "Reusing system PyTorch via --system-site-packages; installing non-torch dependencies.\n"
+                        )
+                        log_fh.flush()
                     editable_cmd.extend(["-e", str(paths["repo_dir"])])
                     _run_step(
                         editable_cmd,
@@ -1589,7 +1593,7 @@ def run_install_sync(
             # Write non-empty managed entrypoint marker for legacy catalog probes (non-trellis2)
             if not meta["shared"] and backend != "trellis2":
                 ep_file = validate_safe_path(paths["state_dir"] / "entrypoint")
-                ep_file.write_text(f"# Managed by Rocko 3D Studio v0.4.2\nvenv_python={venv_python}\n", encoding="utf-8")
+                ep_file.write_text(f"# Managed by Rocko 3D Studio v0.4.3\nvenv_python={venv_python}\n", encoding="utf-8")
 
             log_fh.write(f"=== Install complete: {backend} ({receipt['version']}) ===\n")
             log_fh.flush()
@@ -1863,32 +1867,33 @@ def backend_install(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         return status
 
     # Synchronous install path
-    active_pid = _active_install_pid(paths)
-    if active_pid is not None:
-        status = _format_status(backend, data_dir)
-        status["already_running"] = True
-        status["already_installed"] = False
-        return status
+    with _install_spawn_lock(paths):
+        active_pid = _active_install_pid(paths)
+        if active_pid is not None:
+            status = _format_status(backend, data_dir)
+            status["already_running"] = True
+            status["already_installed"] = False
+            return status
 
-    if force and _active_run_pid(paths) is not None:
-        raise Fail("runtime.busy", f"Cannot reinstall {backend} while a run job is active")
+        if force and _active_run_pid(paths) is not None:
+            raise Fail("runtime.busy", f"Cannot reinstall {backend} while a run job is active")
 
-    existing_receipt, _ = read_verified_receipt(backend, data_dir)
-    if existing_receipt is not None and not force:
-        status = _format_status(backend, data_dir)
-        status["already_running"] = False
-        status["already_installed"] = True
-        return status
+        existing_receipt, _ = read_verified_receipt(backend, data_dir)
+        if existing_receipt is not None and not force:
+            status = _format_status(backend, data_dir)
+            status["already_running"] = False
+            status["already_installed"] = True
+            return status
 
-    if force:
-        paths["receipt_path"].unlink(missing_ok=True)
+        if force:
+            paths["receipt_path"].unlink(missing_ok=True)
 
-    run_install_sync(
-        backend,
-        data_dir,
-        reuse_system_torch=reuse_system_torch,
-        timeout_seconds=timeout_seconds,
-    )
+        run_install_sync(
+            backend,
+            data_dir,
+            reuse_system_torch=reuse_system_torch,
+            timeout_seconds=timeout_seconds,
+        )
     status = _format_status(backend, data_dir)
     status["already_running"] = False
     status["already_installed"] = False
@@ -1903,60 +1908,70 @@ def backend_remove(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
     data_dir = validate_safe_path(Path(ctx["db_path"]).parent.parent / "data")
     paths = backend_paths(backend, data_dir)
 
-    active_install = _active_install_pid(paths)
-    if active_install is not None:
-        raise Fail(
-            "runtime.busy",
-            f"Cannot remove {backend} while an installation is active (pid {active_install})",
-        )
-    active_run = _active_run_pid(paths)
-    if active_run is not None:
-        raise Fail(
-            "runtime.busy",
-            f"Cannot remove {backend} while a backend execution job is active (pid {active_run})",
-        )
-    if meta["gpu"] and _has_active_gpu_db_job(ctx):
-        raise Fail(
-            "runtime.busy",
-            f"Cannot remove {backend} while a GPU generation job is active",
-        )
-
     removed_paths: list[str] = []
-    if backend == "trellis2":
-        targets = [paths["install_root"], paths["repo_dir"], paths["venv_dir"]]
-        existing = [t for t in targets if t.exists()]
-        if not existing:
-            raise Fail("runtime.not_installed", f"Backend '{backend}' is not installed")
-        rt_dir = validate_safe_path(data_dir / "runtime")
-        for target in existing:
+    with _install_spawn_lock(paths):
+        active_install = _active_install_pid(paths)
+        if active_install is not None:
+            raise Fail(
+                "runtime.busy",
+                f"Cannot remove {backend} while an installation is active (pid {active_install})",
+            )
+        active_run = _active_run_pid(paths)
+        if active_run is not None:
+            raise Fail(
+                "runtime.busy",
+                f"Cannot remove {backend} while a backend execution job is active (pid {active_run})",
+            )
+        if meta["gpu"] and _has_active_gpu_db_job(ctx):
+            raise Fail(
+                "runtime.busy",
+                f"Cannot remove {backend} while a GPU generation job is active",
+            )
+
+        if backend == "trellis2":
+            targets = [paths["repo_dir"], paths["venv_dir"], paths["install_root"]]
+            existing = [t for t in targets if t.exists()]
+            if not existing:
+                raise Fail("runtime.not_installed", f"Backend '{backend}' is not installed")
+            has_managed_marker = any(
+                m.is_file() and not _is_symlink_or_junction(m)
+                for m in (paths["receipt_path"], paths["state_path"])
+            )
+            if not has_managed_marker:
+                raise Fail(
+                    "runtime.unmanaged",
+                    f"Refusing to remove TRELLIS.2 runtime directories because '{paths['install_root']}' lacks a managed install receipt or state file",
+                )
+            rt_dir = validate_safe_path(data_dir / "runtime")
+            for target in existing:
+                safe_t = validate_safe_path(target)
+                if safe_t.parent != rt_dir:
+                    raise Fail("tri.unsafe_path", "Refusing to remove unexpected runtime directory")
+                _rmtree_safe(safe_t)
+                removed_paths.append(str(safe_t))
+        else:
+            target = paths["install_root"]
+            if not target.exists():
+                raise Fail("runtime.not_installed", f"Backend '{backend}' is not installed")
             safe_t = validate_safe_path(target)
-            if safe_t.parent != rt_dir:
+            expected_parent = validate_safe_path(paths["base_root"])
+            expected_leaf = "viewer" if backend == "raysynapse_viewer" else backend
+            if safe_t.parent != expected_parent or safe_t.name != expected_leaf:
                 raise Fail("tri.unsafe_path", "Refusing to remove unexpected runtime directory")
+            # Require at least one managed marker before deleting a shared/local directory
+            managed_markers = (
+                safe_t / RECEIPT_FILENAME,
+                safe_t / STATE_FILENAME,
+                safe_t / LOG_FILENAME,
+                safe_t / "entrypoint",
+            )
+            if not any(m.is_file() and not _is_symlink_or_junction(m) for m in managed_markers):
+                raise Fail(
+                    "runtime.unmanaged",
+                    f"Refusing to remove '{safe_t}' because it lacks a managed install receipt or state file",
+                )
             _rmtree_safe(safe_t)
             removed_paths.append(str(safe_t))
-    else:
-        target = paths["install_root"]
-        if not target.exists():
-            raise Fail("runtime.not_installed", f"Backend '{backend}' is not installed")
-        safe_t = validate_safe_path(target)
-        expected_parent = validate_safe_path(paths["base_root"])
-        expected_leaf = "viewer" if backend == "raysynapse_viewer" else backend
-        if safe_t.parent != expected_parent or safe_t.name != expected_leaf:
-            raise Fail("tri.unsafe_path", "Refusing to remove unexpected runtime directory")
-        # Require at least one managed marker before deleting a shared/local directory
-        managed_markers = (
-            safe_t / RECEIPT_FILENAME,
-            safe_t / STATE_FILENAME,
-            safe_t / LOG_FILENAME,
-            safe_t / "entrypoint",
-        )
-        if not any(m.is_file() for m in managed_markers):
-            raise Fail(
-                "runtime.unmanaged",
-                f"Refusing to remove '{safe_t}' because it lacks a managed install receipt or state file",
-            )
-        _rmtree_safe(safe_t)
-        removed_paths.append(str(safe_t))
 
     warning = ""
     if meta["shared"]:
@@ -1999,6 +2014,28 @@ _RESERVED_CLI_FLAGS = frozenset({
     "--model-dir", "--model_dir", "--config", "--log", "--log-dir", "--log_dir",
     "-o", "-i", "-c", "-m",
 })
+_RESERVED_LONG_NORM = frozenset(
+    f.replace("_", "-") for f in _RESERVED_CLI_FLAGS if f.startswith("--")
+)
+_RESERVED_SHORT_FLAGS = frozenset(
+    f for f in _RESERVED_CLI_FLAGS if f.startswith("-") and not f.startswith("--")
+)
+_TRELLIS_JOB_ALLOWED_FLAGS = frozenset({
+    "--seed", "--steps", "--texture-size", "--target-faces",
+})
+
+
+def _is_reserved_cli_flag(flag_norm: str) -> bool:
+    if flag_norm in _RESERVED_CLI_FLAGS or flag_norm == "--":
+        return True
+    if flag_norm.startswith("--"):
+        canon = flag_norm.replace("_", "-")
+        if any(r.startswith(flag_norm) or r.startswith(canon) for r in _RESERVED_LONG_NORM):
+            return True
+    elif flag_norm.startswith("-") and len(flag_norm) >= 2:
+        if flag_norm[:2] in _RESERVED_SHORT_FLAGS:
+            return True
+    return False
 
 
 def _looks_like_external_path(value: str) -> bool:
@@ -2010,6 +2047,27 @@ def _looks_like_external_path(value: str) -> bool:
         return True
     if ".." in re.split(r"[/\\]+", value):
         return True
+    return False
+
+
+def _looks_like_disallowed_path(value: str, data_resolved: Path | None = None) -> bool:
+    if _looks_like_external_path(value):
+        return True
+    norm = value.strip().replace("\\", "/")
+    if not norm:
+        return False
+    if norm.startswith("./"):
+        return True
+    stripped = re.sub(r"^(?:\./)+", "", norm)
+    low = stripped.lower()
+    if low == "data" or low.startswith("data/"):
+        return True
+    if data_resolved is not None and ("/" in norm or "\\" in value):
+        try:
+            if (data_resolved / stripped).exists() or (data_resolved.parent / stripped).exists():
+                return True
+        except OSError:
+            pass
     return False
 
 
@@ -2031,26 +2089,16 @@ def _validate_cli_args(args: Any, *, data_dir: Path | None = None) -> list[str]:
         if item.startswith("-"):
             flag_part, sep, val_part = item.partition("=")
             flag_norm = flag_part.lower()
-            if flag_norm in _RESERVED_CLI_FLAGS:
+            if _is_reserved_cli_flag(flag_norm):
                 raise Fail("tri.unsafe_path", f"Reserved CLI flag rejected: {flag_part!r}")
             if flag_norm in seen_flags:
                 raise Fail("tri.unsafe_path", f"Repeated CLI flag rejected: {flag_part!r}")
             seen_flags.add(flag_norm)
-            if sep and _looks_like_external_path(val_part):
+            if sep and _looks_like_disallowed_path(val_part, data_resolved):
                 raise Fail("tri.unsafe_path", f"Unsafe path in CLI flag rejected: {item!r}")
         else:
-            if _looks_like_external_path(item):
-                # Allow strictly inside data_dir ONLY if explicitly resolved under data_dir and no symlinks
-                allowed_inside = False
-                if data_resolved is not None:
-                    try:
-                        cand = Path(item)
-                        if cand.is_absolute() and not cand.is_symlink() and cand.resolve().is_relative_to(data_resolved):
-                            allowed_inside = True
-                    except OSError:
-                        allowed_inside = False
-                if not allowed_inside:
-                    raise Fail("tri.unsafe_path", f"Absolute or external path in args rejected: {item!r}")
+            if _looks_like_disallowed_path(item, data_resolved):
+                raise Fail("tri.unsafe_path", f"Disallowed path in args rejected: {item!r}")
         cleaned.append(item)
     return cleaned
 
@@ -2125,6 +2173,11 @@ def _discover_run_command(
 
     if backend == "trellis2":
         if input_abs is not None:
+            for item in extra_args:
+                if item.startswith("-"):
+                    flag_part = item.partition("=")[0].lower()
+                    if flag_part not in _TRELLIS_JOB_ALLOWED_FLAGS:
+                        raise Fail("tri.unsafe_path", f"Disallowed trellis2 CLI flag rejected: {flag_part!r}")
             job_script = Path(__file__).resolve().with_name("trellis_job.py")
             return [
                 venv_py,
@@ -2444,7 +2497,10 @@ def backend_run(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
     env["HF_HUB_OFFLINE"] = "1"
     env["TRANSFORMERS_OFFLINE"] = "1"
     if ctx.get("gpu_device") is not None:
-        env["CUDA_VISIBLE_DEVICES"] = str(ctx["gpu_device"]).removeprefix("cuda:")
+        dev_str = str(ctx["gpu_device"]).strip()
+        if dev_str.lower().startswith("cuda:"):
+            dev_str = dev_str[5:].strip()
+        env["CUDA_VISIBLE_DEVICES"] = dev_str
     elif os.environ.get("CUDA_VISIBLE_DEVICES") is not None:
         env["CUDA_VISIBLE_DEVICES"] = os.environ["CUDA_VISIBLE_DEVICES"]
 

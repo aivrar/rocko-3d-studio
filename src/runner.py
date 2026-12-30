@@ -69,11 +69,13 @@ def run(app, image, out, p, device, report, tag, timeout=3500):
         for k in ("SYSTEMROOT", "COMSPEC", "WINDIR"):
             if k in os.environ:
                 env[k] = os.environ[k]
-    cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
-    if cvd is None and device is not None:
-        cvd = str(device)
-    if cvd is not None:
-        env["CUDA_VISIBLE_DEVICES"] = cvd
+    if device is not None:
+        dev_str = str(device).strip()
+        if dev_str.lower().startswith("cuda:"):
+            dev_str = dev_str[5:].strip()
+        env["CUDA_VISIBLE_DEVICES"] = dev_str
+    elif os.environ.get("CUDA_VISIBLE_DEVICES") is not None:
+        env["CUDA_VISIBLE_DEVICES"] = os.environ["CUDA_VISIBLE_DEVICES"]
     cmd = [str(py), "-I", str(Path(__file__).resolve().with_name("trellis_job.py")),
            "--src", str(src), "--image", str(image), "--out", str(out), "--seed", str(p["seed"]),
            "--steps", str(p["steps"]), "--texture-size", str(p["texture_size"]),
