@@ -56,8 +56,8 @@ class Wave4SecurityAndReliabilityTests(unittest.TestCase):
 
     def test_version_bumped_to_0_4_4(self):
         manifest = json.loads((ROOT / "rocko-app.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["version"], "0.4.4")
-        self.assertEqual(runtimes.VIEWER_USER_AGENT, "Rocko3DStudio/0.4.4")
+        self.assertEqual(manifest["version"], "0.4.5")
+        self.assertEqual(runtimes.VIEWER_USER_AGENT, "Rocko3DStudio/0.4.5")
 
     # ------------------------------------------------------------------
     # Fix 1: argparse allow_abbrev=False + reserved prefix & data/ lockdown

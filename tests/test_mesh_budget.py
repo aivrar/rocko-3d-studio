@@ -1,4 +1,4 @@
-"""Unit tests for mesh_budget_analyze and v0.4.4 strict-CSP UI / contract checks."""
+"""Unit tests for mesh_budget_analyze and v0.4.5 strict-CSP UI / contract checks."""
 from __future__ import annotations
 
 import base64
@@ -343,7 +343,13 @@ class MeshBudgetAnalyzeTests(unittest.TestCase):
         app_js = (ROOT / "ui" / "app.js").read_text(encoding="utf-8")
         css = (ROOT / "ui" / "shell.css").read_text(encoding="utf-8")
 
-        # Strict CSP: zero <style>, zero style=, zero inline on*= handlers, zero innerHTML
+        # Strict CSP: explicit meta policy, zero <style>, zero style=, zero inline on*= handlers, zero innerHTML
+        self.assertIn('http-equiv="Content-Security-Policy"', html)
+        self.assertIn("default-src 'none'", html)
+        self.assertIn("script-src 'self'", html)
+        self.assertIn("style-src 'self'", html)
+        self.assertNotIn("unsafe-inline", html)
+        self.assertNotIn("unsafe-eval", html)
         self.assertNotIn("<style", html.lower())
         self.assertNotRegex(html, r"\sstyle\s*=")
         self.assertNotRegex(html, r"\son[a-z]+\s*=")
@@ -360,6 +366,112 @@ class MeshBudgetAnalyzeTests(unittest.TestCase):
         self.assertIn("mesh_budget_analyze", html)
         self.assertIn("mesh_budget_analyze", app_js)
         self.assertIn("tabular-nums", css)
+
+    def test_wave10_gltf_scene_graph_instancing_parent_child_trs_and_matrix_transforms(self):
+        # Build a watertight unit tetrahedron mesh (4 vertices, 4 triangles) in [0,1]x[0,1]x[0,1]
+        verts = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)]
+        tris = [(0, 2, 1), (0, 1, 3), (1, 2, 3), (2, 0, 3)]
+        pos_bytes = b"".join(struct.pack("<3f", *v) for v in verts)
+        idx_bytes = b"".join(struct.pack("<3H", *t) for t in tris)
+        raw = pos_bytes + idx_bytes
+        buf = {
+            "byteLength": len(raw),
+            "uri": "data:application/octet-stream;base64," + base64.b64encode(raw).decode("ascii"),
+        }
+        # Node 0 (parent): scale=[2, 2, 2], children=[1, 2]
+        # Node 1 (child A): translation=[0, 0, 0], mesh=0 -> world [0..2, 0..2, 0..2]
+        # Node 2 (child B): matrix translating by [5, 0, 0] in local space -> parent scale makes world +[10, 0, 0] -> [10..12, 0..2, 0..2]
+        # Node 3 (child C, rotated 90 deg around Z): rotation=[0, 0, sin(45), cos(45)], translation=[0, 0, 0], mesh=0
+        #   under identity root -> rotates (1,0,0) to (0,1,0) and (0,1,0) to (-1,0,0) -> x in [-1, 0], y in [0, 1], z in [0, 1]
+        # Plus an unused mesh 1 NOT referenced by active scene 0 (must NOT be counted!)
+        s45 = 0.5 ** 0.5
+        mat_tx5 = [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            5.0, 0.0, 0.0, 1.0,
+        ]
+        doc = {
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [
+                {"nodes": [0, 3]},
+                {"nodes": [4]},
+            ],
+            "nodes": [
+                {"scale": [2.0, 2.0, 2.0], "children": [1, 2]},
+                {"mesh": 0},
+                {"matrix": mat_tx5, "mesh": 0},
+                {"rotation": [0.0, 0.0, s45, s45], "mesh": 0},
+                {"mesh": 1},
+            ],
+            "buffers": [buf],
+            "bufferViews": [
+                {"buffer": 0, "byteOffset": 0, "byteLength": len(pos_bytes)},
+                {"buffer": 0, "byteOffset": len(pos_bytes), "byteLength": len(idx_bytes)},
+            ],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "type": "VEC3", "count": 4, "min": [0, 0, 0], "max": [1, 1, 1]},
+                {"bufferView": 1, "componentType": 5123, "type": "SCALAR", "count": 12},
+            ],
+            "meshes": [
+                {"primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]},
+                {"primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]},
+            ],
+        }
+        fp = self.ws_root / "scene_instanced.gltf"
+        fp.write_text(json.dumps(doc), encoding="utf-8")
+        rep = self._call_ok(relative_path="scene_instanced.gltf")
+
+        # 3 instances of mesh 0 (4 tris each) = 12 instanced tris; unused mesh 1 ignored!
+        self.assertEqual(rep["mesh_count"], 3)
+        self.assertEqual(rep["triangle_count"], 12)
+        self.assertEqual(rep["vertex_count"], 12)
+        # Topology computed ONCE per unique mesh -> still watertight with 0 degenerate / non-manifold edges!
+        self.assertTrue(rep["topology_analyzed"])
+        self.assertTrue(rep["watertight"])
+        self.assertEqual(rep["degenerate_faces"], 0)
+        self.assertEqual(rep["nonmanifold_edges"], 0)
+        # World AABB spans [-1, 12] in X, [0, 2] in Y, [0, 2] in Z!
+        self.assertEqual(rep["bounds_min"], [-1.0, 0.0, 0.0])
+        self.assertEqual(rep["bounds_max"], [12.0, 2.0, 2.0])
+        self.assertEqual(rep["extents"], [13.0, 2.0, 2.0])
+
+        # Active scene=1 selects only node 4 (1 instance, identity bounds [0,1]^3)
+        doc_s1 = dict(doc, scene=1)
+        fp1 = self.ws_root / "scene_1.gltf"
+        fp1.write_text(json.dumps(doc_s1), encoding="utf-8")
+        rep1 = self._call_ok(relative_path="scene_1.gltf")
+        self.assertEqual(rep1["triangle_count"], 4)
+        self.assertEqual(rep1["extents"], [1.0, 1.0, 1.0])
+
+        # Header-only glTF WITH scene graph transforms accessor min/max bounds accurately!
+        hdr_doc = {
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": [
+                {"translation": [10.0, 0.0, 0.0], "children": [1]},
+                {"scale": [3.0, 2.0, 4.0], "mesh": 0},
+            ],
+            "buffers": [{"byteLength": 1024, "uri": "external.bin"}],
+            "accessors": [
+                {"componentType": 5126, "type": "VEC3", "count": 4, "min": [0, 0, 0], "max": [1, 1, 1]},
+                {"componentType": 5123, "type": "SCALAR", "count": 12},
+            ],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]}],
+        }
+        fp_hdr = self.ws_root / "scene_hdr.gltf"
+        fp_hdr.write_text(json.dumps(hdr_doc), encoding="utf-8")
+        rep_hdr = self._call_ok(relative_path="scene_hdr.gltf")
+        self.assertFalse(rep_hdr["topology_analyzed"])
+        self.assertEqual(rep_hdr["bounds_min"], [10.0, 0.0, 0.0])
+        self.assertEqual(rep_hdr["bounds_max"], [13.0, 2.0, 4.0])
+        self.assertEqual(rep_hdr["extents"], [3.0, 2.0, 4.0])
+
+        # Cyclic node hierarchy must be rejected cleanly
+        cyc_doc = dict(doc, scenes=[{"nodes": [0]}], nodes=[{"children": [1]}, {"children": [0], "mesh": 0}])
+        self._reject("cycle.gltf", json.dumps(cyc_doc).encode("utf-8"))
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-# 3D Studio 0.4.4 tool guide
+# 3D Studio 0.4.5 tool guide
 
 ## Complete Tool Side-Effect Matrix (19 Tools)
 
@@ -48,7 +48,7 @@ Or pass an app/workspace `relative_path` (e.g. `data/procedural/mesh.obj`, `data
 
 ## 1-Click 3D Backends & Live Execution
 
-Rocko 3D Studio `v0.4.4` supports **1-click installation, live install progress, safe removal, and live execution** for 8 opt-in 3D backends — with all caches, `PIP_CACHE_DIR`, and `TMPDIR` strictly confined inside portable runtime `.tmp` directories (never C: or `/mnt/c`).
+Rocko 3D Studio `v0.4.5` supports **1-click installation, live install progress, safe removal, and live execution** for 8 opt-in 3D backends — with all caches, `PIP_CACHE_DIR`, and `TMPDIR` strictly confined inside portable runtime `.tmp` directories (never C: or `/mnt/c`).
 
 | Backend | Repo | License & Notes | Runtime Location |
 | --- | --- | --- | --- |

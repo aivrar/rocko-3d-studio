@@ -637,6 +637,177 @@ def _read_gltf_accessor(
     return out
 
 
+_IDENTITY_MAT4: tuple[float, ...] = (
+    1.0, 0.0, 0.0, 0.0,
+    0.0, 1.0, 0.0, 0.0,
+    0.0, 0.0, 1.0, 0.0,
+    0.0, 0.0, 0.0, 1.0,
+)
+_MAX_GLTF_NODE_DEPTH = 256
+_MAX_GLTF_NODE_INSTANCES = 100_000
+
+
+def _finite_gltf_num(val: Any) -> float:
+    if type(val) not in (int, float) or not math.isfinite(val) or abs(val) > 1e15:
+        raise Fail("tri.invalid", "Invalid non-finite glTF transform value")
+    return float(val)
+
+
+def _mat4_mul(a: tuple[float, ...], b: tuple[float, ...]) -> tuple[float, ...]:
+    """Multiply two column-major 4x4 matrices (parent a * child b)."""
+    out = [0.0] * 16
+    for col in range(4):
+        b0 = b[col * 4]
+        b1 = b[col * 4 + 1]
+        b2 = b[col * 4 + 2]
+        b3 = b[col * 4 + 3]
+        for row in range(4):
+            val = (
+                a[row] * b0
+                + a[4 + row] * b1
+                + a[8 + row] * b2
+                + a[12 + row] * b3
+            )
+            if not math.isfinite(val) or abs(val) > 1e15:
+                raise Fail("tri.invalid", "glTF transform overflow")
+            out[col * 4 + row] = val
+    return tuple(out)
+
+
+def _mat4_transform_point(m: tuple[float, ...], pt: tuple[float, float, float]) -> tuple[float, float, float]:
+    x, y, z = pt
+    out = (
+        m[0] * x + m[4] * y + m[8] * z + m[12],
+        m[1] * x + m[5] * y + m[9] * z + m[13],
+        m[2] * x + m[6] * y + m[10] * z + m[14],
+    )
+    if not _finite_vec3(out):
+        raise Fail("tri.invalid", "Non-finite transformed glTF vertex coordinate")
+    return out
+
+
+def _gltf_node_local_matrix(node: dict[str, Any]) -> tuple[float, ...]:
+    if "matrix" in node:
+        raw_m = node["matrix"]
+        if not isinstance(raw_m, list) or len(raw_m) != 16:
+            raise Fail("tri.invalid", "Invalid glTF node matrix")
+        return tuple(_finite_gltf_num(v) for v in raw_m)
+
+    tx = ty = tz = 0.0
+    if "translation" in node:
+        t = node["translation"]
+        if not isinstance(t, list) or len(t) != 3:
+            raise Fail("tri.invalid", "Invalid glTF node translation")
+        tx, ty, tz = (_finite_gltf_num(t[0]), _finite_gltf_num(t[1]), _finite_gltf_num(t[2]))
+
+    qx = qy = qz = 0.0
+    qw = 1.0
+    if "rotation" in node:
+        r = node["rotation"]
+        if not isinstance(r, list) or len(r) != 4:
+            raise Fail("tri.invalid", "Invalid glTF node rotation")
+        qx, qy, qz, qw = (_finite_gltf_num(v) for v in r)
+        norm = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+        if norm <= 1e-12:
+            raise Fail("tri.invalid", "Invalid zero-length glTF rotation quaternion")
+        qx, qy, qz, qw = qx / norm, qy / norm, qz / norm, qw / norm
+
+    sx = sy = sz = 1.0
+    if "scale" in node:
+        s = node["scale"]
+        if not isinstance(s, list) or len(s) != 3:
+            raise Fail("tri.invalid", "Invalid glTF node scale")
+        sx, sy, sz = (_finite_gltf_num(s[0]), _finite_gltf_num(s[1]), _finite_gltf_num(s[2]))
+
+    r00 = 1.0 - 2.0 * (qy * qy + qz * qz)
+    r01 = 2.0 * (qx * qy - qz * qw)
+    r02 = 2.0 * (qx * qz + qy * qw)
+    r10 = 2.0 * (qx * qy + qz * qw)
+    r11 = 1.0 - 2.0 * (qx * qx + qz * qz)
+    r12 = 2.0 * (qy * qz - qx * qw)
+    r20 = 2.0 * (qx * qz - qy * qw)
+    r21 = 2.0 * (qy * qz + qx * qw)
+    r22 = 1.0 - 2.0 * (qx * qx + qy * qy)
+
+    return (
+        r00 * sx, r10 * sx, r20 * sx, 0.0,
+        r01 * sy, r11 * sy, r21 * sy, 0.0,
+        r02 * sz, r12 * sz, r22 * sz, 0.0,
+        tx,       ty,       tz,       1.0,
+    )
+
+
+def _collect_gltf_instances(doc: dict[str, Any], mesh_count: int) -> list[tuple[int, tuple[float, ...]]]:
+    """Walk the active glTF scene's nodes recursively; fall back to raw meshes only when scenes/nodes are absent."""
+    raw_scenes = doc.get("scenes")
+    raw_nodes = doc.get("nodes")
+    if raw_scenes is not None and (not isinstance(raw_scenes, list) or not all(isinstance(s, dict) for s in raw_scenes)):
+        raise Fail("tri.invalid", "Malformed glTF scenes")
+    if raw_nodes is not None and (not isinstance(raw_nodes, list) or not all(isinstance(nd, dict) for nd in raw_nodes)):
+        raise Fail("tri.invalid", "Malformed glTF nodes")
+
+    scenes = raw_scenes or []
+    nodes = raw_nodes or []
+    if not scenes and not nodes:
+        return [(mi, _IDENTITY_MAT4) for mi in range(mesh_count)]
+
+    if scenes:
+        scene_idx = _uint(doc.get("scene", 0))
+        if scene_idx >= len(scenes):
+            raise Fail("tri.invalid", "Invalid glTF active scene index")
+        root_nodes = scenes[scene_idx].get("nodes", [])
+        if not isinstance(root_nodes, list):
+            raise Fail("tri.invalid", "Malformed glTF scene nodes")
+    else:
+        child_indices: set[int] = set()
+        for nd in nodes:
+            kids = nd.get("children", [])
+            if not isinstance(kids, list):
+                raise Fail("tri.invalid", "Malformed glTF node children")
+            for c in kids:
+                ci = _uint(c)
+                if ci >= len(nodes):
+                    raise Fail("tri.invalid", "Invalid glTF child node reference")
+                child_indices.add(ci)
+        root_nodes = [i for i in range(len(nodes)) if i not in child_indices]
+        if nodes and not root_nodes:
+            raise Fail("tri.invalid", "Cycle detected in glTF node hierarchy")
+
+    instances: list[tuple[int, tuple[float, ...]]] = []
+    visiting: set[int] = set()
+
+    def walk(node_ref: Any, parent_world: tuple[float, ...], depth: int) -> None:
+        ni = _uint(node_ref)
+        if ni >= len(nodes):
+            raise Fail("tri.invalid", "Invalid glTF node reference")
+        if ni in visiting:
+            raise Fail("tri.invalid", "Cycle detected in glTF node hierarchy")
+        if depth > _MAX_GLTF_NODE_DEPTH:
+            raise Fail("tri.invalid", "glTF node hierarchy exceeds max depth")
+        node = nodes[ni]
+        world = _mat4_mul(parent_world, _gltf_node_local_matrix(node))
+        if "mesh" in node and node["mesh"] is not None:
+            mi = _uint(node["mesh"])
+            if mi >= mesh_count:
+                raise Fail("tri.invalid", "Invalid glTF mesh reference")
+            if len(instances) >= _MAX_GLTF_NODE_INSTANCES:
+                raise Fail("tri.invalid", "glTF scene exceeds max node instance limit")
+            instances.append((mi, world))
+        kids = node.get("children", [])
+        if not isinstance(kids, list):
+            raise Fail("tri.invalid", "Malformed glTF node children")
+        visiting.add(ni)
+        try:
+            for c in kids:
+                walk(c, world, depth + 1)
+        finally:
+            visiting.remove(ni)
+
+    for rn in root_nodes:
+        walk(rn, _IDENTITY_MAT4, 0)
+    return instances
+
+
 def _analyze_gltf_doc(doc: dict[str, Any], fmt_name: str, glb_bin: bytes | None) -> dict[str, Any]:
     if not isinstance(doc, dict):
         raise Fail("tri.invalid", f"Invalid {fmt_name.upper()} root document")
@@ -662,61 +833,65 @@ def _analyze_gltf_doc(doc: dict[str, Any], fmt_name: str, glb_bin: bytes | None)
             raise Fail("tri.invalid", "Invalid glTF accessor shape, component or count")
         return count
 
-    total_verts = 0
-    total_tris = 0
-    total_normals = 0
-    total_uvs = 0
-    seen_pos_acc: set[int] = set()
-    seen_nrm_acc: set[int] = set()
-    seen_uv_acc: set[int] = set()
-
-    hdr_min = [math.inf, math.inf, math.inf]
-    hdr_max = [-math.inf, -math.inf, -math.inf]
-    has_hdr_bounds = False
-
-    prim_entries: list[tuple[int, int | None, int]] = []
-
+    # 1. Validate & extract metadata per unique mesh
+    mesh_infos: list[dict[str, Any]] = []
     for mesh_def in meshes:
         if not isinstance(mesh_def.get("primitives"), list):
             raise Fail("tri.invalid", "Malformed glTF primitive array")
+        m_verts = 0
+        m_tris = 0
+        m_normals = 0
+        m_uvs = 0
+        seen_pos: set[int] = set()
+        seen_nrm: set[int] = set()
+        seen_uv: set[int] = set()
+        m_hdr_min = [math.inf, math.inf, math.inf]
+        m_hdr_max = [-math.inf, -math.inf, -math.inf]
+        m_has_hdr = False
+        m_prims: list[tuple[int, int | None, int]] = []
+
         for prim in mesh_def["primitives"]:
             if not isinstance(prim, dict) or not isinstance(prim.get("attributes"), dict):
                 raise Fail("tri.invalid", "Malformed glTF primitive")
             attrs = prim["attributes"]
             pos_idx = attrs.get("POSITION")
             p_cnt = acc_count(pos_idx, "VEC3")
-            if pos_idx not in seen_pos_acc:
-                seen_pos_acc.add(pos_idx)
-                total_verts += p_cnt
+            if pos_idx not in seen_pos:
+                seen_pos.add(pos_idx)
+                m_verts += p_cnt
                 p_acc = accessors[pos_idx]
                 pmin = p_acc.get("min")
                 pmax = p_acc.get("max")
                 if pmin is not None or pmax is not None:
-                    if (not isinstance(pmin, list) or not isinstance(pmax, list)
-                            or len(pmin) != 3 or len(pmax) != 3
-                            or not all(type(v) in (int, float) and abs(v) <= 1e15 for v in pmin + pmax)
-                            or any(lo > hi for lo, hi in zip(pmin, pmax))):
+                    if (
+                        not isinstance(pmin, list)
+                        or not isinstance(pmax, list)
+                        or len(pmin) != 3
+                        or len(pmax) != 3
+                        or not all(type(v) in (int, float) and math.isfinite(v) and abs(v) <= 1e15 for v in pmin + pmax)
+                        or any(lo > hi for lo, hi in zip(pmin, pmax))
+                    ):
                         raise Fail("tri.invalid", "Invalid glTF position bounds")
-                    has_hdr_bounds = True
+                    m_has_hdr = True
                     for axis in range(3):
-                        hdr_min[axis] = min(hdr_min[axis], float(pmin[axis]))
-                        hdr_max[axis] = max(hdr_max[axis], float(pmax[axis]))
+                        m_hdr_min[axis] = min(m_hdr_min[axis], float(pmin[axis]))
+                        m_hdr_max[axis] = max(m_hdr_max[axis], float(pmax[axis]))
 
             nrm_idx = attrs.get("NORMAL")
             if "NORMAL" in attrs:
                 if acc_count(nrm_idx, "VEC3") != p_cnt:
                     raise Fail("tri.invalid", "Mismatched glTF normal count")
-                if nrm_idx not in seen_nrm_acc:
-                    seen_nrm_acc.add(nrm_idx)
-                    total_normals += p_cnt
+                if nrm_idx not in seen_nrm:
+                    seen_nrm.add(nrm_idx)
+                    m_normals += p_cnt
 
             uv_idx = attrs.get("TEXCOORD_0")
             if "TEXCOORD_0" in attrs:
                 if acc_count(uv_idx, "VEC2") != p_cnt:
                     raise Fail("tri.invalid", "Mismatched glTF UV count")
-                if uv_idx not in seen_uv_acc:
-                    seen_uv_acc.add(uv_idx)
-                    total_uvs += p_cnt
+                if uv_idx not in seen_uv:
+                    seen_uv.add(uv_idx)
+                    m_uvs += p_cnt
 
             mode = _uint(prim.get("mode", 4))
             if mode < 4:
@@ -726,81 +901,172 @@ def _analyze_gltf_doc(doc: dict[str, Any], fmt_name: str, glb_bin: bytes | None)
             if mode > 6 or elem_cnt < 3 or (mode == 4 and elem_cnt % 3):
                 raise Fail("tri.invalid", "Malformed glTF triangle primitive")
             tris = elem_cnt // 3 if mode == 4 else elem_cnt - 2
-            total_tris += tris
-            prim_entries.append((pos_idx, idx_acc, mode))
+            m_tris += tris
+            m_prims.append((pos_idx, idx_acc, mode))
 
+        mesh_infos.append(
+            {
+                "verts": m_verts,
+                "tris": m_tris,
+                "normals": m_normals,
+                "uvs": m_uvs,
+                "prims": m_prims,
+                "hdr_min": tuple(m_hdr_min),
+                "hdr_max": tuple(m_hdr_max),
+                "has_hdr_bounds": m_has_hdr,
+            }
+        )
+
+    # 2. Walk active scene graph composing parent->child transforms (fallback to raw meshes if absent)
+    instances = _collect_gltf_instances(doc, len(meshes))
+
+    total_verts = sum(mesh_infos[mi]["verts"] for mi, _ in instances)
+    total_tris = sum(mesh_infos[mi]["tris"] for mi, _ in instances)
+    total_normals = sum(mesh_infos[mi]["normals"] for mi, _ in instances)
+    total_uvs = sum(mesh_infos[mi]["uvs"] for mi, _ in instances)
     if not total_tris:
         raise Fail("tri.invalid", f"{fmt_name.upper()} contains no triangles")
 
-    # Attempt inline buffer decode for exact topology + bounds when bounded
+    # 3. Compute manifold/watertight topology per unique referenced mesh when inline buffers are bounded
+    unique_used = sorted({mi for mi, _ in instances if mesh_infos[mi]["tris"] > 0})
+    unique_tris = sum(mesh_infos[mi]["tris"] for mi in unique_used)
+    unique_verts = sum(mesh_infos[mi]["verts"] for mi in unique_used)
+
     buffers = _decode_gltf_inline_buffers(doc, glb_bin)
-    all_verts: list[tuple[float, float, float]] = []
-    all_tris: list[tuple[int, int, int]] = []
-    decoded_ok = bool(buffers) and total_tris <= MAX_TOPOLOGY_TRIANGLES and total_verts <= 3 * MAX_TOPOLOGY_TRIANGLES
+    decoded_ok = (
+        bool(buffers)
+        and unique_tris <= MAX_TOPOLOGY_TRIANGLES
+        and unique_verts <= 3 * MAX_TOPOLOGY_TRIANGLES
+    )
+    decoded_mesh_verts: dict[int, list[tuple[float, float, float]]] = {}
+    decoded_mesh_local_bounds: dict[int, tuple[tuple[float, float, float], tuple[float, float, float]]] = {}
+    deg = bnd = nm = 0
+    wt = True
 
     if decoded_ok:
-        pos_cache: dict[int, tuple[int, int]] = {}
-        for pos_idx, idx_acc, mode in prim_entries:
-            if pos_idx in pos_cache:
-                base, p_len = pos_cache[pos_idx]
-            else:
-                pts = _read_gltf_accessor(doc, buffers, pos_idx)
-                if pts is None:
-                    decoded_ok = False
-                    break
-                base = len(all_verts)
-                for p in pts:
-                    pt = (float(p[0]), float(p[1]), float(p[2]))
-                    if not _finite_vec3(pt):
-                        raise Fail("tri.invalid", "Invalid glTF vertex coordinate")
-                    all_verts.append(pt)
-                p_len = len(pts)
-                pos_cache[pos_idx] = (base, p_len)
+        for mi in unique_used:
+            m_verts: list[tuple[float, float, float]] = []
+            m_tris: list[tuple[int, int, int]] = []
+            pos_cache: dict[int, tuple[int, int]] = {}
+            for pos_idx, idx_acc, mode in mesh_infos[mi]["prims"]:
+                if pos_idx in pos_cache:
+                    base, p_len = pos_cache[pos_idx]
+                else:
+                    pts = _read_gltf_accessor(doc, buffers, pos_idx)
+                    if pts is None:
+                        decoded_ok = False
+                        break
+                    base = len(m_verts)
+                    for p in pts:
+                        pt = (float(p[0]), float(p[1]), float(p[2]))
+                        if not _finite_vec3(pt):
+                            raise Fail("tri.invalid", "Invalid glTF vertex coordinate")
+                        m_verts.append(pt)
+                    p_len = len(pts)
+                    pos_cache[pos_idx] = (base, p_len)
 
-            if idx_acc is not None:
-                idxs = _read_gltf_accessor(doc, buffers, idx_acc)
-                if idxs is None:
-                    decoded_ok = False
-                    break
-                seq = [int(i) for i in idxs]
-            else:
-                seq = list(range(p_len))
+                if idx_acc is not None:
+                    idxs = _read_gltf_accessor(doc, buffers, idx_acc)
+                    if idxs is None:
+                        decoded_ok = False
+                        break
+                    seq = [int(i) for i in idxs]
+                else:
+                    seq = list(range(p_len))
 
-            if any(i < 0 or i >= p_len for i in seq):
-                raise Fail("tri.invalid", "Out-of-range glTF vertex index")
+                if any(i < 0 or i >= p_len for i in seq):
+                    raise Fail("tri.invalid", "Out-of-range glTF vertex index")
 
-            if mode == 4:
-                for t in range(0, len(seq) - 2, 3):
-                    all_tris.append((base + seq[t], base + seq[t + 1], base + seq[t + 2]))
-            elif mode == 5:
-                for t in range(len(seq) - 2):
-                    if t % 2 == 0:
-                        all_tris.append((base + seq[t], base + seq[t + 1], base + seq[t + 2]))
-                    else:
-                        all_tris.append((base + seq[t + 1], base + seq[t], base + seq[t + 2]))
-            elif mode == 6:
-                for t in range(1, len(seq) - 1):
-                    all_tris.append((base + seq[0], base + seq[t], base + seq[t + 1]))
+                if mode == 4:
+                    for t in range(0, len(seq) - 2, 3):
+                        m_tris.append((base + seq[t], base + seq[t + 1], base + seq[t + 2]))
+                elif mode == 5:
+                    for t in range(len(seq) - 2):
+                        if t % 2 == 0:
+                            m_tris.append((base + seq[t], base + seq[t + 1], base + seq[t + 2]))
+                        else:
+                            m_tris.append((base + seq[t + 1], base + seq[t], base + seq[t + 2]))
+                elif mode == 6:
+                    for t in range(1, len(seq) - 1):
+                        m_tris.append((base + seq[0], base + seq[t], base + seq[t + 1]))
 
-    if decoded_ok and all_verts and all_tris:
-        deg, bnd, nm, wt = _triangle_topology(all_verts, all_tris)
-        bmin, bmax, ext, diag = _bounds_from_vertices(all_verts)
-        topo_analyzed = True
-    else:
+            if not decoded_ok:
+                break
+            m_deg, m_bnd, m_nm, m_wt = _triangle_topology(m_verts, m_tris)
+            deg += m_deg
+            bnd += m_bnd
+            nm += m_nm
+            wt = wt and m_wt
+            decoded_mesh_verts[mi] = m_verts
+            if m_verts:
+                xs = [p[0] for p in m_verts]
+                ys = [p[1] for p in m_verts]
+                zs = [p[2] for p in m_verts]
+                decoded_mesh_local_bounds[mi] = (
+                    (min(xs), min(ys), min(zs)),
+                    (max(xs), max(ys), max(zs)),
+                )
+
+    topo_analyzed = decoded_ok and bool(decoded_mesh_verts)
+    if not topo_analyzed:
         deg = bnd = nm = 0
         wt = False
-        topo_analyzed = False
-        if has_hdr_bounds:
-            ext_t = (hdr_max[0] - hdr_min[0], hdr_max[1] - hdr_min[1], hdr_max[2] - hdr_min[2])
-            bmin = _round_vec3((hdr_min[0], hdr_min[1], hdr_min[2]))
-            bmax = _round_vec3((hdr_max[0], hdr_max[1], hdr_max[2]))
-            ext = _round_vec3(ext_t)
-            diag = round(math.hypot(*ext_t), 6)
+
+    # 4. Accumulate transformed world bounding extents per instance
+    world_min = [math.inf, math.inf, math.inf]
+    world_max = [-math.inf, -math.inf, -math.inf]
+    has_world_bounds = False
+
+    total_inst_verts = (
+        sum(len(decoded_mesh_verts[mi]) for mi, _ in instances if mi in decoded_mesh_verts)
+        if topo_analyzed
+        else 0
+    )
+    use_exact_verts = topo_analyzed and total_inst_verts <= 3 * MAX_TOPOLOGY_TRIANGLES
+
+    for mi, world in instances:
+        info = mesh_infos[mi]
+        if info["tris"] <= 0:
+            continue
+        if use_exact_verts and mi in decoded_mesh_verts:
+            for pt in decoded_mesh_verts[mi]:
+                wx, wy, wz = _mat4_transform_point(world, pt)
+                if wx < world_min[0]: world_min[0] = wx
+                if wy < world_min[1]: world_min[1] = wy
+                if wz < world_min[2]: world_min[2] = wz
+                if wx > world_max[0]: world_max[0] = wx
+                if wy > world_max[1]: world_max[1] = wy
+                if wz > world_max[2]: world_max[2] = wz
+                has_world_bounds = True
         else:
-            bmin = [0.0, 0.0, 0.0]
-            bmax = [0.0, 0.0, 0.0]
-            ext = [0.0, 0.0, 0.0]
-            diag = 0.0
+            lbounds = decoded_mesh_local_bounds.get(mi)
+            if lbounds is None and info["has_hdr_bounds"]:
+                lbounds = (info["hdr_min"], info["hdr_max"])
+            if lbounds is not None:
+                lo, hi = lbounds
+                for lx in (lo[0], hi[0]):
+                    for ly in (lo[1], hi[1]):
+                        for lz in (lo[2], hi[2]):
+                            wx, wy, wz = _mat4_transform_point(world, (lx, ly, lz))
+                            if wx < world_min[0]: world_min[0] = wx
+                            if wy < world_min[1]: world_min[1] = wy
+                            if wz < world_min[2]: world_min[2] = wz
+                            if wx > world_max[0]: world_max[0] = wx
+                            if wy > world_max[1]: world_max[1] = wy
+                            if wz > world_max[2]: world_max[2] = wz
+                            has_world_bounds = True
+
+    if has_world_bounds:
+        ext_t = (world_max[0] - world_min[0], world_max[1] - world_min[1], world_max[2] - world_min[2])
+        bmin = _round_vec3((world_min[0], world_min[1], world_min[2]))
+        bmax = _round_vec3((world_max[0], world_max[1], world_max[2]))
+        ext = _round_vec3(ext_t)
+        diag = round(math.hypot(*ext_t), 6)
+    else:
+        bmin = [0.0, 0.0, 0.0]
+        bmax = [0.0, 0.0, 0.0]
+        ext = [0.0, 0.0, 0.0]
+        diag = 0.0
 
     return {
         "format": fmt_name,
@@ -808,7 +1074,7 @@ def _analyze_gltf_doc(doc: dict[str, Any], fmt_name: str, glb_bin: bytes | None)
         "triangle_count": total_tris,
         "normal_count": total_normals,
         "uv_count": total_uvs,
-        "mesh_count": len(meshes),
+        "mesh_count": len(instances),
         "material_count": len(materials) if isinstance(materials, list) else 0,
         "bounds_min": bmin,
         "bounds_max": bmax,
