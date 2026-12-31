@@ -91,7 +91,7 @@ MAX_VIEWER_DOWNLOAD_BYTES = 256 * 1024 * 1024
 MAX_VIEWER_EXTRACTED_BYTES = 512 * 1024 * 1024
 MAX_VIEWER_EXTRACTED_FILES = 10_000
 MAX_METADATA_BYTES = 4 * 1024 * 1024
-VIEWER_USER_AGENT = "Rocko3DStudio/0.4.3"
+VIEWER_USER_AGENT = "Rocko3DStudio/0.4.4"
 
 INSTALLABLE_BACKENDS: dict[str, dict[str, Any]] = {
     "ashen_core": {
@@ -1191,7 +1191,7 @@ def _install_raysynapse_viewer_sync(
 
     with paths["log_path"].open("w", encoding="utf-8") as log_fh:
         log_fh.write(
-            f"=== Rocko 3D Studio v0.4.3 Installer: {meta['display_name']} (raysynapse_viewer) ===\n"
+            f"=== Rocko 3D Studio v0.4.4 Installer: {meta['display_name']} (raysynapse_viewer) ===\n"
             f"Releases API: {RAYSYNAPSE_RELEASES_API}\n"
             f"Install root: {paths['install_root']}\n"
         )
@@ -1349,7 +1349,7 @@ def run_install_sync(
 
     with paths["log_path"].open("w", encoding="utf-8") as log_fh:
         log_fh.write(
-            f"=== Rocko 3D Studio v0.4.3 Installer: {meta['display_name']} ({backend}) ===\n"
+            f"=== Rocko 3D Studio v0.4.4 Installer: {meta['display_name']} ({backend}) ===\n"
             f"Repo: {meta['git_url']}\n"
             f"Install root: {paths['install_root']}\n"
             f"Repo path: {paths['repo_dir']}\n"
@@ -1593,7 +1593,7 @@ def run_install_sync(
             # Write non-empty managed entrypoint marker for legacy catalog probes (non-trellis2)
             if not meta["shared"] and backend != "trellis2":
                 ep_file = validate_safe_path(paths["state_dir"] / "entrypoint")
-                ep_file.write_text(f"# Managed by Rocko 3D Studio v0.4.3\nvenv_python={venv_python}\n", encoding="utf-8")
+                ep_file.write_text(f"# Managed by Rocko 3D Studio v0.4.4\nvenv_python={venv_python}\n", encoding="utf-8")
 
             log_fh.write(f"=== Install complete: {backend} ({receipt['version']}) ===\n")
             log_fh.flush()

@@ -19,12 +19,17 @@
     <a href="https://agentrocko.com/"><strong>Website</strong></a> ·
     <a href="https://agentrocko.com/manual/"><strong>User Manual</strong></a> ·
     <a href="https://github.com/aivrar/rocko-3d-studio/wiki"><strong>App Wiki</strong></a> ·
-    <a href="https://github.com/aivrar/rocko-3d-studio/releases"><strong>Releases (<code>v0.4.3</code>)</strong></a> ·
+    <a href="https://github.com/aivrar/rocko-3d-studio/releases"><strong>Releases (<code>v0.4.4</code>)</strong></a> ·
     <a href="https://agentrocko.com/projects/#rocko-apps"><strong>All 12 Rocko Apps</strong></a>
   </p>
 </div>
 
 ---
+
+## What's New in `v0.4.4`
+
+- **Mesh LOD & Engine Budget Analyzer (`mesh_budget_analyze`, 19 agent tools total):** Pure-Python stdlib read-only analyzer supporting ASCII/binary STL, OBJ, GLTF, and GLB files (from a saved `asset_id`, app/workspace `relative_path`, or safe off-C: `path`), reporting vertex/triangle/normal/UV counts, AABB extents & diagonal, degenerate-face and non-manifold edge hints, concrete game-engine polygon budget verdicts (`mobile_web <= 15k`, `desktop_webgpu <= 80k`, `hero_prop <= 200k`), and actionable LOD0/LOD1/LOD2 decimation guidance.
+- **Strict-CSP Mesh Budget UI Readout:** Adds a live **Mesh LOD & Engine Budget** readout with tabular numbers in `ui/` and moves all styling into `ui/shell.css` for zero inline JS/CSS under strict CSP.
 
 ## What's New in `v0.4.3`
 
@@ -47,7 +52,7 @@
 
 ## What It Does
 
-**Rocko 3D Studio** (`v0.4.3`) brings local 3D generation, procedural PBR modeling, offscreen Ashen Core rendering, RaySynapse WebGPU model inspection, and 1-click isolated GPU 3D backends into Agent Rocko. [Agent Rocko](https://github.com/aivrar/AgentRocko) · [TRELLIS.2](https://github.com/microsoft/TRELLIS.2) · [Ashen Engine](https://github.com/nkieswetter/ashen-engine)
+**Rocko 3D Studio** (`v0.4.4`) brings local 3D generation, procedural PBR modeling, offscreen Ashen Core rendering, RaySynapse WebGPU model inspection, Mesh LOD & Engine Budget analysis, and 1-click isolated GPU 3D backends into Agent Rocko. [Agent Rocko](https://github.com/aivrar/AgentRocko) · [TRELLIS.2](https://github.com/microsoft/TRELLIS.2) · [Ashen Engine](https://github.com/nkieswetter/ashen-engine)
 
 - **Image to Textured 3D (`GLB` + PBR):** Turn reference images into textured 3D meshes with SHA-256 verified artifact handoff.
 - **Interactive 3D Canvas Preview:** Inspect and drag-to-orbit generated meshes directly inside Agent Rocko's Canvas pane.
@@ -61,7 +66,7 @@
 
 ## Agent Tools & Handoff
 
-`asset_list`, `asset_save`, `preflight`, `generate_3d`, `mesh_preview`, `asset_export`, `runtime_status`, `backend_catalog`, `rig_plan`, `procedural_3d_generate`, `mesh_repair`, `splat_inspect`, `ashen_render_plan`, `ashen_render_execute`, `backend_install`, `backend_install_status`, `backend_remove`, `backend_run`.
+`asset_list`, `asset_save`, `preflight`, `generate_3d`, `mesh_preview`, `asset_export`, `runtime_status`, `backend_catalog`, `rig_plan`, `procedural_3d_generate`, `mesh_repair`, `mesh_budget_analyze`, `splat_inspect`, `ashen_render_plan`, `ashen_render_execute`, `backend_install`, `backend_install_status`, `backend_remove`, `backend_run`.
 
 - Input images are verified by `sha256` inside `data/inbox/` before generation.
 - `generate_3d` runs as a GPU-leased background job writing `model.glb`, preview geometry (`positions.f32`, `indices.u32`), and `meta.json` under `data/assets/<asset_id>/`.
@@ -93,7 +98,7 @@ This app is built for [**Agent Rocko**](https://github.com/aivrar/AgentRocko) �
 | [**Agent Rocko**](https://github.com/aivrar/AgentRocko) | **Core Hub** | Local-first multi-agent AI desktop workspace (Windows & Linux), Canvas apps, Role/Skill Packs & GPU creative studios | [Website](https://agentrocko.com/) · [Wiki](https://github.com/aivrar/AgentRocko/wiki) · [Windows `.exe`](https://github.com/aivrar/AgentRocko/releases/latest) |
 | [**Rocko App Manager**](https://github.com/aivrar/rocko-app-manager) | `v1.2.3` | Starter hub & visual App Builder — pin apps, wrap GitHub repos, design `rocko-app.json` blueprints | [Wiki](https://github.com/aivrar/rocko-app-manager/wiki) · [Releases](https://github.com/aivrar/rocko-app-manager/releases) |
 | [**Rocko DAW**](https://github.com/aivrar/rocko-daw) | `v0.4.2` | AI-native multi-track DAW — tactile piano roll, live stereo oscilloscope & FFT, per-track FX rack, FluidSynth WAV synthesis, Overtone 48 kHz mastering & ACE-Step 1.5 | [Wiki](https://github.com/aivrar/rocko-daw/wiki) · [Releases](https://github.com/aivrar/rocko-daw/releases) |
-| **Rocko 3D Studio** *(this app)* | `v0.4.3` | 3D Asset Factory — WebGL2 Cook-Torrance PBR viewport, shared `ashen_core` rendering, opt-in installers (`TRELLIS.2`, `TripoSR`, `UniRig`, `Hunyuan3D-2`, `HY-Motion-1.0`, `nerfstudio`) & procedural meshes | [Wiki](https://github.com/aivrar/rocko-3d-studio/wiki) · [Releases](https://github.com/aivrar/rocko-3d-studio/releases) |
+| **Rocko 3D Studio** *(this app)* | `v0.4.4` | 3D Asset Factory — WebGL2 Cook-Torrance PBR viewport, Mesh LOD budget analyzer, shared `ashen_core` rendering, opt-in installers (`TRELLIS.2`, `TripoSR`, `UniRig`, `Hunyuan3D-2`, `HY-Motion-1.0`, `nerfstudio`) & procedural meshes | [Wiki](https://github.com/aivrar/rocko-3d-studio/wiki) · [Releases](https://github.com/aivrar/rocko-3d-studio/releases) |
 | [**Rocko Game Studio**](https://github.com/aivrar/rocko-game-studio) | `v0.3.4` | Co-driven 2D & 3D playable game workbench — JS engine packs (Three.js/PlayCanvas/Phaser/Rapier/Gelatin/Rigby2D), Godot 4, shared Raea MP4 render & portable HTML5 export | [Wiki](https://github.com/aivrar/rocko-game-studio/wiki) · [Releases](https://github.com/aivrar/rocko-game-studio/releases) |
 | [**Rocko CAD Studio**](https://github.com/aivrar/rocko-cad-studio) | `v0.3.3` | Code-first parametric mechanical CAD & 3D printing workbench in millimeters — CNC 3D viewport, printability checks, CadQuery/OpenSCAD/FreeCAD installers & binary STL/OBJ export | [Wiki](https://github.com/aivrar/rocko-cad-studio/wiki) · [Releases](https://github.com/aivrar/rocko-cad-studio/releases) |
 | [**Rocko Motion Studio**](https://github.com/aivrar/rocko-motion-studio) | `v0.3.5` | Code-first 60 FPS motion graphics, explainers & launch video workbench — shared `raea` & `ashen_core`, `openmontage`, `bloodshot`, beat-synced timeline, Brand Kits & VME handoff | [Wiki](https://github.com/aivrar/rocko-motion-studio/wiki) · [Releases](https://github.com/aivrar/rocko-motion-studio/releases) |

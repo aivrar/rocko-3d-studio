@@ -5,444 +5,6 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Rocko 3D Studio</title>
   <link rel="stylesheet" href="shell.css">
-  <style>
-    .grid {
-      display: grid;
-      grid-template-columns: 276px minmax(0, 1fr);
-      gap: 12px;
-      padding: 12px;
-      flex: 1 1 auto;
-      min-height: 0;
-      overflow: auto;
-      align-items: start;
-    }
-    body[data-mode="short"] .grid {
-      grid-template-columns: 248px minmax(0, 1fr);
-      gap: 8px;
-      padding: 8px;
-    }
-    body[data-mode="compact"] .grid {
-      grid-template-columns: 1fr;
-    }
-    body[data-mode="compact"] .stage-panel {
-      order: -1;
-    }
-    @media (max-width: 759px) {
-      .grid { grid-template-columns: 1fr; }
-      .stage-panel { order: -1; }
-    }
-    .stack { display: flex; flex-direction: column; gap: 10px; min-height: 0; }
-    .row { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
-    .pill {
-      font-size: 11px;
-      font-weight: 500;
-      padding: 3px 8px;
-      border-radius: 999px;
-      border: 1px solid var(--border);
-      background: rgba(255, 255, 255, 0.03);
-      color: var(--muted);
-      font-family: var(--mono);
-      font-variant-numeric: tabular-nums;
-      white-space: nowrap;
-    }
-    .pill-ready {
-      border-color: rgba(52, 211, 153, 0.35);
-      color: #6ee7b7;
-      background: rgba(52, 211, 153, 0.08);
-    }
-    .pill-accent {
-      border-color: rgba(56, 189, 248, 0.38);
-      color: #7dd3fc;
-      background: rgba(56, 189, 248, 0.10);
-    }
-    .pill-warn {
-      border-color: rgba(251, 191, 36, 0.42);
-      color: #fcd34d;
-      background: rgba(251, 191, 36, 0.10);
-    }
-    .pill-danger {
-      border-color: rgba(248, 113, 113, 0.42);
-      color: #fca5a5;
-      background: rgba(248, 113, 113, 0.10);
-    }
-
-    /* 3D Backends & 1-Click Install drawer cards */
-    .backend-card {
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 10px 12px;
-      background: var(--bg-inset);
-      display: flex;
-      flex-direction: column;
-      gap: 7px;
-    }
-    .backend-card.is-ready { border-color: rgba(52, 211, 153, 0.35); }
-    .backend-card.is-installing { border-color: rgba(56, 189, 248, 0.48); }
-    .backend-card.is-failed { border-color: rgba(248, 113, 113, 0.42); }
-    .backend-head {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      flex-wrap: wrap;
-    }
-    .backend-title {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      font-weight: 700;
-      font-size: 13px;
-    }
-    .backend-meta {
-      font-size: 11.5px;
-      color: var(--muted);
-      line-height: 1.4;
-    }
-    .backend-regional {
-      font-size: 11px;
-      color: #fcd34d;
-      background: rgba(251, 191, 36, 0.09);
-      border: 1px solid rgba(251, 191, 36, 0.28);
-      border-radius: 6px;
-      padding: 5px 8px;
-    }
-    .backend-check {
-      display: flex;
-      align-items: flex-start;
-      gap: 7px;
-      font-size: 11.5px;
-      color: var(--text);
-      cursor: pointer;
-    }
-    .backend-check input { margin-top: 2px; flex-shrink: 0; }
-    .backend-path {
-      font-family: var(--mono);
-      font-size: 10.5px;
-      color: var(--muted);
-      overflow-wrap: anywhere;
-    }
-    .backend-log {
-      white-space: pre-wrap;
-      overflow-wrap: anywhere;
-      max-height: 150px;
-      overflow: auto;
-      background: rgba(0, 0, 0, 0.35);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 7px 8px;
-      font-family: var(--mono);
-      font-size: 10.5px;
-      color: #cbd5e1;
-      margin: 0;
-    }
-
-    /* Sidebar asset library */
-    .sidebar { gap: 10px; min-width: 0; }
-    .section-head {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-    }
-    .section-title {
-      font-size: 11px;
-      font-weight: 700;
-      letter-spacing: 0.06em;
-      text-transform: uppercase;
-      color: var(--muted);
-    }
-    .asset-list { gap: 5px; max-height: 196px; overflow: auto; }
-    body[data-mode="short"] .asset-list { max-height: 148px; }
-    .item {
-      border: 1px solid var(--border);
-      border-radius: 7px;
-      padding: 7px 9px;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 6px;
-      cursor: pointer;
-      background: var(--bg-inset);
-      transition: border-color 120ms ease, background-color 120ms ease;
-    }
-    .item:hover { border-color: var(--border-strong); background: var(--panel-elev); }
-    .item.selected {
-      border-color: var(--accent);
-      background: rgba(56, 189, 248, 0.09);
-      box-shadow: inset 2px 0 0 var(--accent);
-    }
-    .item-name {
-      font-size: 12.5px;
-      font-weight: 600;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-      min-width: 0;
-    }
-    .divider { border: 0; border-top: 1px solid var(--border); width: 100%; margin: 2px 0; }
-    .issues-box .notice { margin: 0; }
-
-    /* Hero 3D Studio Viewport */
-    .stage-panel {
-      padding: 0;
-      overflow: hidden;
-      background: var(--panel);
-      display: flex;
-      flex-direction: column;
-      min-width: 0;
-    }
-    .viewport-shell {
-      position: relative;
-      width: 100%;
-      height: clamp(540px, 68vh, 720px);
-      min-height: 540px;
-      background: #070a10;
-      border-bottom: 1px solid var(--border);
-      overflow: hidden;
-      user-select: none;
-    }
-    body[data-mode="short"] .viewport-shell {
-      height: max(368px, calc(100vh - 64px));
-      min-height: 368px;
-    }
-    .viewport {
-      width: 100%;
-      height: 100%;
-      display: block;
-      cursor: grab;
-    }
-    .viewport:active { cursor: grabbing; }
-
-    /* Floating Studio HUD */
-    .hud-layer {
-      position: absolute;
-      inset: 0;
-      pointer-events: none;
-      display: flex;
-      flex-direction: column;
-      justify-content: space-between;
-      padding: 10px 12px;
-    }
-    .hud-top, .hud-bottom {
-      display: flex;
-      justify-content: space-between;
-      align-items: flex-start;
-      gap: 8px;
-    }
-    .hud-top { flex-wrap: nowrap; }
-    .hud-bottom { align-items: flex-end; flex-wrap: nowrap; }
-    @media (max-width: 980px) {
-      .hud-top { flex-wrap: wrap; }
-    }
-    .hud-block {
-      pointer-events: auto;
-      display: flex;
-      flex-direction: column;
-      gap: 4px;
-      min-width: 0;
-    }
-    .hud-title-card {
-      background: var(--hud-bg);
-      border: 1px solid var(--hud-border);
-      backdrop-filter: blur(10px);
-      -webkit-backdrop-filter: blur(10px);
-      border-radius: 8px;
-      padding: 6px 10px;
-      display: flex;
-      flex-direction: column;
-      gap: 4px;
-      max-width: 390px;
-    }
-    .hud-title-row {
-      display: flex;
-      align-items: center;
-      gap: 7px;
-      min-width: 0;
-    }
-    #vp-label {
-      font-size: 13px;
-      font-weight: 700;
-      letter-spacing: -0.01em;
-      color: var(--text);
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-    .mat-swatches {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      flex-wrap: wrap;
-    }
-    .mat-chip {
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-      font-size: 10px;
-      color: var(--muted);
-      font-family: var(--mono);
-    }
-    .mat-dot {
-      width: 7px;
-      height: 7px;
-      border-radius: 50%;
-      border: 1px solid rgba(255, 255, 255, 0.28);
-      display: inline-block;
-    }
-    .mat-dot.emissive {
-      box-shadow: 0 0 7px #2ee6ff;
-    }
-
-    /* Segmented mode bar */
-    .hud-controls {
-      pointer-events: auto;
-      display: flex;
-      flex-direction: column;
-      align-items: flex-end;
-      gap: 5px;
-      flex-shrink: 0;
-    }
-    .hud-sub-row {
-      display: flex;
-      align-items: center;
-      gap: 4px;
-      flex-wrap: wrap;
-      justify-content: flex-end;
-    }
-    .seg-group {
-      display: inline-flex;
-      padding: 2px;
-      gap: 2px;
-      border-radius: 7px;
-      background: var(--hud-bg);
-      border: 1px solid var(--hud-border);
-      backdrop-filter: blur(10px);
-      -webkit-backdrop-filter: blur(10px);
-    }
-    .seg-btn {
-      border: 0;
-      background: transparent;
-      color: var(--muted);
-      font: 600 11px/1 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-      padding: 5px 9px;
-      border-radius: 5px;
-      cursor: pointer;
-      white-space: nowrap;
-      transition: background-color 120ms ease, color 120ms ease;
-    }
-    .seg-btn:hover { color: var(--text); background: rgba(255, 255, 255, 0.06); }
-    .seg-btn.active {
-      background: rgba(56, 189, 248, 0.22);
-      color: #e0f6ff;
-      box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.45);
-    }
-    [data-theme="light"] .seg-btn.active {
-      background: rgba(2, 132, 199, 0.16);
-      color: #0369a1;
-    }
-
-    /* Telemetry HUD bottom-left */
-    .telemetry-bar {
-      pointer-events: auto;
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      flex-wrap: wrap;
-      background: var(--hud-bg);
-      border: 1px solid var(--hud-border);
-      backdrop-filter: blur(10px);
-      -webkit-backdrop-filter: blur(10px);
-      border-radius: 8px;
-      padding: 6px 11px;
-      font-family: var(--mono);
-      font-variant-numeric: tabular-nums;
-      font-size: 11px;
-      color: var(--muted);
-    }
-    .tel-item { display: inline-flex; align-items: baseline; gap: 4px; }
-    .tel-k { font-size: 9.5px; letter-spacing: 0.06em; text-transform: uppercase; opacity: 0.72; }
-    .tel-v { color: var(--text); font-weight: 600; }
-    .tel-sep { opacity: 0.25; }
-    #mesh-stats { display: inline-flex; align-items: center; gap: 8px; border: 0; background: none; padding: 0; font-size: 11px; }
-
-    /* Bottom-right gizmo & orbit hint */
-    .hud-right-bottom {
-      pointer-events: none;
-      display: flex;
-      flex-direction: column;
-      align-items: flex-end;
-      gap: 5px;
-    }
-    .axis-gizmo {
-      width: 68px;
-      height: 68px;
-      display: block;
-    }
-    .orbit-hint {
-      font-size: 10.5px;
-      color: rgba(148, 163, 184, 0.72);
-      font-family: var(--mono);
-      background: var(--hud-bg);
-      border: 1px solid var(--hud-border);
-      padding: 3px 8px;
-      border-radius: 6px;
-      backdrop-filter: blur(8px);
-    }
-
-    /* Compact Asset Factory below Hero Viewport */
-    .factory {
-      padding: 12px 14px;
-      min-width: 0;
-    }
-    .factory-head {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      margin-bottom: 6px;
-    }
-    .factory details {
-      border-top: 1px solid var(--border);
-      padding: 8px 0;
-    }
-    .factory summary {
-      cursor: pointer;
-      font-weight: 600;
-      font-size: 12.5px;
-      color: var(--text);
-      margin-bottom: 6px;
-    }
-    .factory label {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      font-size: 12px;
-      color: var(--muted);
-    }
-    .factory input, .factory select {
-      min-height: 30px;
-      padding: 4px 8px;
-      background: var(--bg-inset);
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      font: 12px/1.3 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-    }
-    .factory pre {
-      white-space: pre-wrap;
-      overflow-wrap: anywhere;
-      max-height: 220px;
-      overflow: auto;
-      background: var(--bg-inset);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 8px;
-      font-family: var(--mono);
-      font-size: 11.5px;
-      color: #cbd5e1;
-      margin: 6px 0 0;
-    }
-    .factory pre:empty { display: none; }
-  </style>
 </head>
 <body>
   <div class="app">
@@ -452,7 +14,7 @@
         <span class="brand-mark" aria-hidden="true">3D</span>
         <span>Rocko 3D Studio</span>
       </div>
-      <span class="pill pill-accent">PBR ASSET FACTORY · v0.4.3</span>
+      <span class="pill pill-accent">PBR ASSET FACTORY · v0.4.4</span>
       <span id="rt-pill" class="pill">Checking 3D Backends…</span>
       <span class="spacer"></span>
       <button id="btn-ashen-quick" class="btn" type="button">Render with Ashen Core</button>
@@ -540,10 +102,32 @@
 
         <section class="factory">
           <div class="factory-head">
-            <span class="section-title">Asset Factory · 0.4.3 Live Pipelines</span>
-            <span class="pill">8 1-Click Backends · Shared Ashen Core &amp; RaySynapse</span>
+            <span class="section-title">Asset Factory · 0.4.4 Live Pipelines</span>
+            <span class="pill">8 1-Click Backends · Mesh LOD Budget Analyzer</span>
           </div>
-          <details open><summary>Ashen Core Offscreen 3D Render (live execution)</summary>
+
+          <details open id="budget-details"><summary>Mesh LOD &amp; Engine Budget Readout (STL / OBJ / GLTF / GLB)</summary>
+            <form id="budget-form" class="row" data-tool="mesh_budget_analyze">
+              <label>Source
+                <select id="budget-source-mode" name="source_mode">
+                  <option value="selected">Selected asset GLB</option>
+                  <option value="relative_path">App / Workspace relative path</option>
+                  <option value="path">Safe local path (off C:)</option>
+                </select>
+              </label>
+              <label>Mesh path <input id="budget-mesh-path" name="mesh_path" placeholder="data/procedural/... or data/inbox/model.glb"></label>
+              <button class="btn btn-primary" type="submit">Analyze Budget</button>
+              <span id="budget-tier-pill" class="pill">Awaiting mesh…</span>
+            </form>
+            <div id="budget-readout" class="budget-readout" aria-live="polite">
+              <div id="budget-kpis" class="budget-kpi-grid"></div>
+              <div id="budget-tiers" class="budget-tiers"></div>
+              <div id="budget-lods" class="budget-lod-strip"></div>
+              <ul id="budget-advice" class="budget-advice-list"></ul>
+            </div>
+          </details>
+
+          <details><summary>Ashen Core Offscreen 3D Render (live execution)</summary>
             <form id="ashen-render-form" class="row" data-tool="ashen_render_execute">
               <label>Source
                 <select id="ashen-source-mode" name="source_mode">
@@ -555,9 +139,9 @@
                 </select>
               </label>
               <label>Mesh path <input id="ashen-mesh-path" name="relative_path" placeholder="data/procedural/... or data/inbox/..."></label>
-              <label>W <input name="width" type="number" min="64" max="4096" value="1280" style="width:76px"></label>
-              <label>H <input name="height" type="number" min="64" max="4096" value="720" style="width:76px"></label>
-              <label>Samples <input name="samples" type="number" min="1" max="16" value="1" style="width:58px"></label>
+              <label>W <input name="width" class="num-input-md" type="number" min="64" max="4096" value="1280"></label>
+              <label>H <input name="height" class="num-input-md" type="number" min="64" max="4096" value="720"></label>
+              <label>Samples <input name="samples" class="num-input-sm" type="number" min="1" max="16" value="1"></label>
               <button class="btn btn-primary" type="submit">Render with Ashen Core</button>
             </form>
             <pre id="ashen-render-out" aria-live="polite"></pre>
@@ -578,7 +162,7 @@
               </label>
               <label>Input path <input name="input_path" placeholder="data/inbox/image.png or mesh.glb"></label>
               <label>Prompt <input name="prompt" placeholder="Optional prompt (Hunyuan3D-2 / HY-Motion)"></label>
-              <label>Timeout (s) <input name="timeout_seconds" type="number" min="5" max="3600" value="300" style="width:76px"></label>
+              <label>Timeout (s) <input name="timeout_seconds" class="num-input-md" type="number" min="5" max="3600" value="300"></label>
               <button class="btn" type="submit">Run Backend</button>
             </form>
             <pre aria-live="polite"></pre>
@@ -629,7 +213,7 @@
     </main>
 
     <aside id="drawer-rt" class="drawer" hidden>
-      <div class="row" style="justify-content:space-between">
+      <div class="row row-between">
         <div>
           <strong>3D Backends &amp; 1-Click Install</strong>
           <div id="rt-shared-path" class="backend-path">Portable shared runtime: resolving…</div>
@@ -639,7 +223,7 @@
           <button id="close-rt" class="btn btn-xs" type="button">Close</button>
         </div>
       </div>
-      <div id="rt-action-notice" class="notice" style="margin:0" hidden></div>
+      <div id="rt-action-notice" class="notice notice-flush" hidden></div>
       <div id="rt-box" class="stack"></div>
     </aside>
   </div>

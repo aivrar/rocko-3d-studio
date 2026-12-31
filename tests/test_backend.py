@@ -178,7 +178,7 @@ class BackendTests(unittest.TestCase):
 
     def test_manifest_object_schemas_are_strict(self):
         manifest = json.loads((Path(__file__).parents[1] / "rocko-app.json").read_text())
-        self.assertEqual(manifest["version"], "0.4.3")
+        self.assertEqual(manifest["version"], "0.4.4")
         self.assertCountEqual([tool["name"] for tool in manifest["tools"]], main.TOOLS.keys())
 
         def check(schema):

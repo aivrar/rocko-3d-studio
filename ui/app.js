@@ -73,8 +73,8 @@ function updateMaterialSwatches(usedIds) {
     const chip = document.createElement('span');
     chip.className = 'mat-chip';
     const dot = document.createElement('span');
-    dot.className = 'mat-dot' + (m.id === 4 ? ' emissive' : '');
-    dot.style.background = m.hex;
+    const dotVariant = m.id >= 0 && m.id <= 4 ? ` mat-dot-${m.id}` : '';
+    dot.className = 'mat-dot' + dotVariant + (m.id === 4 ? ' emissive' : '');
     const lbl = document.createElement('span');
     lbl.textContent = m.name;
     chip.append(dot, lbl);
@@ -193,6 +193,7 @@ async function loadPreviewMesh({ silent = false, resetCamera = false } = {}) {
     if (!silent) {
       banner(`Loaded preview mesh for ${targetAsset.name} (${pos.vCount.toLocaleString()} verts · ${idx.tCount.toLocaleString()} tris).`);
     }
+    analyzeMeshBudget({ sourceMode: 'selected', silent: true }).catch(() => {});
   } catch (e) {
     if (badge) {
       badge.textContent = targetAsset.status?.toUpperCase() || 'DRAFT';
@@ -306,14 +307,174 @@ async function refresh({ preserveDirty = false } = {}) {
   }
 }
 
+function renderMeshBudget(report) {
+  const pill = $('budget-tier-pill');
+  const kpisEl = $('budget-kpis');
+  const tiersEl = $('budget-tiers');
+  const lodsEl = $('budget-lods');
+  const adviceEl = $('budget-advice');
+  if (!kpisEl || !tiersEl || !lodsEl || !adviceEl) return;
+
+  const tierLabels = {
+    mobile_web: 'FITS MOBILE WEB (<=15K)',
+    desktop_webgpu: 'FITS DESKTOP WEBGPU (<=80K)',
+    hero_prop: 'FITS HERO PROP (<=200K)',
+    exceeds_hero_prop: 'EXCEEDS HERO PROP (>200K)',
+  };
+  if (pill) {
+    const rec = report.recommended_tier || 'exceeds_hero_prop';
+    pill.textContent = tierLabels[rec] || rec;
+    pill.className =
+      rec === 'mobile_web' || rec === 'desktop_webgpu'
+        ? 'pill pill-ready'
+        : rec === 'hero_prop'
+          ? 'pill pill-warn'
+          : 'pill pill-danger';
+  }
+
+  const ext = Array.isArray(report.extents) ? report.extents : [0, 0, 0];
+  const extText = `${Number(ext[0]).toFixed(2)} × ${Number(ext[1]).toFixed(2)} × ${Number(ext[2]).toFixed(2)}`;
+  const topoText = report.topology_analyzed
+    ? `${(report.degenerate_faces || 0).toLocaleString()} deg · ${(report.nonmanifold_edges || 0).toLocaleString()} NM`
+    : 'Header-only';
+
+  const kpiRows = [
+    ['Format / Size', `${String(report.source?.format || '').toUpperCase()} · ${((report.source?.bytes || 0) / 1024).toFixed(1)} KB`],
+    ['Triangles', (report.triangle_count || 0).toLocaleString()],
+    ['Vertices', (report.vertex_count || 0).toLocaleString()],
+    ['Normals / UVs', `${(report.normal_count || 0).toLocaleString()} / ${(report.uv_count || 0).toLocaleString()}`],
+    ['AABB Extents', `${extText} (diag ${Number(report.diagonal || 0).toFixed(2)})`],
+    ['Topology Hints', topoText],
+  ];
+
+  const kpiNodes = kpiRows.map(([k, v]) => {
+    const card = document.createElement('div');
+    card.className = 'budget-kpi';
+    const lbl = document.createElement('span');
+    lbl.className = 'budget-kpi-label';
+    lbl.textContent = k;
+    const val = document.createElement('span');
+    val.className = 'budget-kpi-val';
+    val.textContent = v;
+    card.append(lbl, val);
+    return card;
+  });
+  kpisEl.replaceChildren(...kpiNodes);
+
+  const tierNodes = (report.budgets || []).map((b) => {
+    const card = document.createElement('div');
+    card.className = `budget-tier-card status-${b.status || 'pass'}`;
+
+    const head = document.createElement('div');
+    head.className = 'budget-tier-head';
+    const name = document.createElement('span');
+    name.textContent = `${b.label} (<= ${(b.max_triangles || 0).toLocaleString()})`;
+    const badge = document.createElement('span');
+    badge.className =
+      b.status === 'pass'
+        ? 'pill pill-ready'
+        : b.status === 'warn'
+          ? 'pill pill-warn'
+          : 'pill pill-danger';
+    badge.textContent =
+      b.status === 'pass' ? 'PASS' : b.status === 'warn' ? 'TIGHT' : `OVER +${(b.over_by_triangles || 0).toLocaleString()}`;
+    head.append(name, badge);
+
+    const prog = document.createElement('progress');
+    prog.className = 'budget-progress';
+    prog.max = 100;
+    prog.value = Math.min(100, Math.round(Number(b.utilization_pct) || 0));
+
+    const meta = document.createElement('div');
+    meta.className = 'budget-tier-meta';
+    const uSpan = document.createElement('span');
+    uSpan.textContent = `${Number(b.utilization_pct || 0).toFixed(1)}% utilized`;
+    const rSpan = document.createElement('span');
+    rSpan.textContent = b.within_budget ? 'Within budget' : `Decimate ${Number(b.reduction_pct_needed || 0).toFixed(1)}%`;
+    meta.append(uSpan, rSpan);
+
+    card.append(head, prog, meta);
+    return card;
+  });
+  tiersEl.replaceChildren(...tierNodes);
+
+  const lodNodes = (report.lod_targets || []).map((l) => {
+    const chip = document.createElement('span');
+    chip.className = 'pill pill-accent';
+    chip.textContent = `${l.level}: ${(l.target_triangles || 0).toLocaleString()} tris (-${Number(l.reduction_pct || 0).toFixed(0)}%)`;
+    chip.title = l.use_case || '';
+    return chip;
+  });
+  lodsEl.replaceChildren(...lodNodes);
+
+  const adviceNodes = (report.lod_advice || []).map((line) => {
+    const li = document.createElement('li');
+    li.className = 'budget-advice-item';
+    li.textContent = line;
+    return li;
+  });
+  adviceEl.replaceChildren(...adviceNodes);
+}
+
+function renderMeshBudgetMessage(msg, isError = false) {
+  for (const id of ['budget-kpis', 'budget-tiers', 'budget-lods']) {
+    $(id)?.replaceChildren();
+  }
+  const pill = $('budget-tier-pill');
+  const adviceEl = $('budget-advice');
+  if (pill) {
+    pill.textContent = isError ? 'ANALYSIS ERROR' : 'READY';
+    pill.className = isError ? 'pill pill-danger' : 'pill';
+  }
+  if (adviceEl) {
+    const li = document.createElement('li');
+    li.className = 'budget-advice-item';
+    li.textContent = msg;
+    adviceEl.replaceChildren(li);
+  }
+}
+
+async function analyzeMeshBudget({ sourceMode = 'selected', meshPath = '', silent = false } = {}) {
+  const payload = {};
+  if (sourceMode === 'selected') {
+    if (!selected || selected.status !== 'ready') {
+      if (!silent) {
+        renderMeshBudgetMessage('Select a generated/ready asset or switch Source to a mesh file path.', true);
+      }
+      return null;
+    }
+    payload.asset_id = selected.id;
+  } else if (sourceMode === 'relative_path') {
+    if (!meshPath) {
+      if (!silent) renderMeshBudgetMessage('Enter an app-relative or workspace-relative .stl/.obj/.gltf/.glb path.', true);
+      return null;
+    }
+    payload.relative_path = meshPath;
+  } else {
+    if (!meshPath) {
+      if (!silent) renderMeshBudgetMessage('Enter a safe local path off C: (.stl/.obj/.gltf/.glb).', true);
+      return null;
+    }
+    payload.path = meshPath;
+  }
+  const report = await api('mesh_budget_analyze', payload);
+  renderMeshBudget(report);
+  if (!silent) {
+    banner(
+      `Mesh budget (${report.source.format}): ${report.triangle_count.toLocaleString()} tris, ` +
+      `recommended tier ${report.recommended_tier}.`
+    );
+  }
+  return report;
+}
+
 function renderBackendsPanel() {
   const box = $('rt-box');
   if (!box) return;
   box.replaceChildren();
   if (!backendStatuses.length) {
     const n = document.createElement('div');
-    n.className = 'notice';
-    n.style.margin = '0';
+    n.className = 'notice notice-flush';
     n.textContent = 'Loading 3D backend statuses…';
     box.appendChild(n);
     return;
@@ -531,8 +692,7 @@ function renderAssets() {
   box.replaceChildren();
   if (!assets.length) {
     const d = document.createElement('div');
-    d.style.color = 'var(--muted)';
-    d.style.fontSize = '12px';
+    d.className = 'empty-hint';
     d.textContent = 'No 3D assets yet. Create one below.';
     box.appendChild(d);
     return;
@@ -712,6 +872,20 @@ for (const form of document.querySelectorAll('.factory form')) {
     for (const field of form.querySelectorAll('input[type=number]')) {
       payload[field.name] = field.valueAsNumber;
     }
+    if (tool === 'mesh_budget_analyze') {
+      const mode = payload.source_mode || 'selected';
+      const customPath = (payload.mesh_path || '').trim();
+      button.disabled = true;
+      try {
+        await analyzeMeshBudget({ sourceMode: mode, meshPath: customPath, silent: false });
+      } catch (error) {
+        renderMeshBudgetMessage(error.message, true);
+        banner(error.message, true);
+      } finally {
+        button.disabled = false;
+      }
+      return;
+    }
     if (tool === 'ashen_render_execute') {
       const mode = payload.source_mode || 'selected';
       const customPath = (payload.relative_path || '').trim();
@@ -755,9 +929,12 @@ for (const form of document.querySelectorAll('.factory form')) {
         ? { timeoutMs: Math.max(120000, ((Number(payload.timeout_seconds) || 300) + 30) * 1000) }
         : {};
       const result = await api(tool, payload, opts);
-      if (tool === 'procedural_3d_generate' && result.relative_path && result.format === 'obj') {
-        $('repair-path').value = result.relative_path;
-        if ($('ashen-mesh-path')) $('ashen-mesh-path').value = result.relative_path;
+      if (tool === 'procedural_3d_generate' && result.relative_path) {
+        if (result.format === 'obj') {
+          $('repair-path').value = result.relative_path;
+          if ($('ashen-mesh-path')) $('ashen-mesh-path').value = result.relative_path;
+        }
+        if ($('budget-mesh-path')) $('budget-mesh-path').value = result.relative_path;
       }
       output.textContent = tool === 'backend_catalog'
         ? result.backends.map((pack) => pack.name + ' · ' + pack.role + ' · ' +
