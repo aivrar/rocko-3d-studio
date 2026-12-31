@@ -16,7 +16,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Install pytest
-        run: python -m pip install --upgrade pytest
+      - name: Install test dependencies
+        run: python -m pip install --upgrade pytest pillow PyYAML==6.0.3
       - name: Run pytest suite
         run: python -m pytest -q
