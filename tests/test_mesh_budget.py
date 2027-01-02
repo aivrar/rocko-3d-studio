@@ -5,7 +5,6 @@ import base64
 import json
 import os
 from pathlib import Path
-import re
 import sqlite3
 import struct
 import sys

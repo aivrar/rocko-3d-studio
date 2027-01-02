@@ -15,12 +15,12 @@
         <span class="brand-mark" aria-hidden="true">3D</span>
         <span>Rocko 3D Studio</span>
       </div>
-      <span class="pill pill-accent">PBR ASSET FACTORY · v0.4.5</span>
+      <span class="pill pill-accent">PBR ASSET FACTORY · v0.5.0</span>
       <span id="rt-pill" class="pill">Checking 3D Backends…</span>
       <span class="spacer"></span>
-      <button id="btn-ashen-quick" class="btn" type="button">Render with Ashen Core</button>
+      <button id="btn-render-quick" class="btn" type="button">Render 3D PNG</button>
       <button id="btn-refresh" class="btn" type="button">Refresh</button>
-      <button id="btn-runtime" class="btn btn-primary" type="button">3D Backends &amp; Install</button>
+      <button id="btn-runtime" class="btn btn-primary" type="button">3D Engines &amp; Install</button>
     </header>
     <div id="banner" class="notice" hidden></div>
 
@@ -103,8 +103,8 @@
 
         <section class="factory">
           <div class="factory-head">
-            <span class="section-title">Asset Factory · 0.4.5 Live Pipelines</span>
-            <span class="pill">8 1-Click Backends · Mesh LOD Budget Analyzer</span>
+            <span class="section-title">Asset Factory · 0.5.0 Live Pipelines</span>
+            <span class="pill">2 Native MIT Engines · 6 Optional AI Pipelines · LOD Budget</span>
           </div>
 
           <details open id="budget-details"><summary>Mesh LOD &amp; Engine Budget Readout (STL / OBJ / GLTF / GLB)</summary>
@@ -128,31 +128,41 @@
             </div>
           </details>
 
-          <details><summary>Ashen Core Offscreen 3D Render (live execution)</summary>
-            <form id="ashen-render-form" class="row" data-tool="ashen_render_execute">
+          <details><summary>Rocko Native Offscreen 3D Render (MIT · live execution)</summary>
+            <form id="rocko-render-form" class="row" data-tool="rocko_render_execute">
               <label>Source
-                <select id="ashen-source-mode" name="source_mode">
+                <select id="render-source-mode" name="source_mode">
                   <option value="selected">Selected asset GLB (fallback: Hero Drone)</option>
                   <option value="valkyrie_drone">Procedural · valkyrie_drone</option>
                   <option value="cube">Procedural · cube</option>
                   <option value="pyramid">Procedural · pyramid</option>
-                  <option value="path">Custom mesh path (.obj/.glb/.stl)</option>
+                  <option value="path">Custom mesh path (.obj/.glb/.gltf/.stl)</option>
                 </select>
               </label>
-              <label>Mesh path <input id="ashen-mesh-path" name="relative_path" placeholder="data/procedural/... or data/inbox/..."></label>
+              <label>Mesh path <input id="render-mesh-path" name="relative_path" placeholder="data/procedural/... or data/inbox/..."></label>
+              <label>Pass
+                <select name="pass_mode">
+                  <option value="beauty" selected>beauty</option>
+                  <option value="clay">clay</option>
+                  <option value="wireframe">wireframe</option>
+                  <option value="normal">normal</option>
+                  <option value="depth">depth</option>
+                </select>
+              </label>
+              <label>Turntable <input name="turntable_frames" class="num-input-sm" type="number" min="1" max="72" value="1"></label>
               <label>W <input name="width" class="num-input-md" type="number" min="64" max="4096" value="1280"></label>
               <label>H <input name="height" class="num-input-md" type="number" min="64" max="4096" value="720"></label>
               <label>Samples <input name="samples" class="num-input-sm" type="number" min="1" max="16" value="1"></label>
-              <button class="btn btn-primary" type="submit">Render with Ashen Core</button>
+              <button class="btn btn-primary" type="submit">Render 3D PNG</button>
             </form>
-            <pre id="ashen-render-out" aria-live="polite"></pre>
+            <pre id="rocko-render-out" aria-live="polite"></pre>
           </details>
-          <details><summary>Run Installed 3D Backend (live venv CLI)</summary>
+          <details><summary>Run 3D Engine or Installed AI Pipeline</summary>
             <form class="row" data-tool="backend_run">
               <label>Backend
                 <select name="backend">
-                  <option value="ashen_core">ashen_core</option>
-                  <option value="raysynapse_viewer">raysynapse_viewer</option>
+                  <option value="rocko_renderer">rocko_renderer (Native MIT)</option>
+                  <option value="rocko_viewport">rocko_viewport (Native MIT)</option>
                   <option value="trellis2">trellis2</option>
                   <option value="triposr">triposr</option>
                   <option value="unirig">unirig</option>
@@ -216,8 +226,8 @@
     <aside id="drawer-rt" class="drawer" hidden>
       <div class="row row-between">
         <div>
-          <strong>3D Backends &amp; 1-Click Install</strong>
-          <div id="rt-shared-path" class="backend-path">Portable shared runtime: resolving…</div>
+          <strong>3D Engines &amp; Optional AI Pipelines</strong>
+          <div id="rt-shared-path" class="backend-path">Native MIT engines ready · Optional GPU runtimes stay off C:</div>
         </div>
         <div class="row">
           <button id="btn-rt-refresh" class="btn btn-xs" type="button">Refresh</button>

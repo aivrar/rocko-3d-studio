@@ -5,7 +5,7 @@
 
   <h1>Rocko 3D Studio</h1>
 
-  <p><strong>Local Image-to-3D GLB & PBR mesh studio for Agent Rocko wrapping microsoft/TRELLIS.2 with interactive Canvas 3D orbit preview.</strong></p>
+  <p><strong>Local 3D Asset Factory for Agent Rocko with built-in Native MIT 3D Renderer &amp; WebGL2 PBR Viewport, Mesh LOD Budget Analyzer, and optional 1-click AI 3D pipelines.</strong></p>
 
   <p>
     <a href="https://github.com/aivrar/rocko-3d-studio/releases/latest"><img src="https://img.shields.io/github/v/release/aivrar/rocko-3d-studio?style=flat-square&color=3159ff" alt="Latest Release" /></a>
@@ -20,7 +20,7 @@
     <a href="https://agentrocko.com/manual/"><strong>User Manual</strong></a> ·
     <a href="https://github.com/aivrar/rocko-3d-studio/wiki"><strong>App Wiki</strong></a> ·
     <a href="CHANGELOG.md"><strong>Changelog</strong></a> ·
-    <a href="https://github.com/aivrar/rocko-3d-studio/releases"><strong>Releases (<code>v0.4.5</code>)</strong></a> ·
+    <a href="https://github.com/aivrar/rocko-3d-studio/releases"><strong>Releases (<code>v0.5.0</code>)</strong></a> ·
     <a href="https://agentrocko.com/projects/#rocko-apps"><strong>All 22 Rocko Apps</strong></a>
   </p>
 </div>
@@ -29,37 +29,35 @@
 
 ## What It Does
 
-**Rocko 3D Studio** (`v0.4.5`) brings local 3D generation, procedural PBR modeling, offscreen Ashen Core rendering, RaySynapse WebGPU model inspection, Mesh LOD & Engine Budget analysis, and 1-click isolated GPU 3D backends into Agent Rocko. [Agent Rocko](https://github.com/aivrar/AgentRocko) · [TRELLIS.2](https://github.com/microsoft/TRELLIS.2) · [Ashen Engine](https://github.com/nkieswetter/ashen-engine)
+**Rocko 3D Studio** (`v0.5.0`) brings native MIT offline 3D rendering, interactive WebGL2 PBR studio inspection, procedural modeling, Mesh LOD & Engine Budget analysis, and optional 1-click isolated AI 3D pipelines directly into [Agent Rocko](https://github.com/aivrar/AgentRocko) — with zero required pip packages in the base install.
 
-- **Image to Textured 3D (`GLB` + PBR):** Turn reference images into textured 3D meshes with SHA-256 verified artifact handoff.
-- **Interactive 3D Canvas Preview:** Inspect and drag-to-orbit generated meshes directly inside Agent Rocko's Canvas pane.
-- **Opt-in GPU Runtime:** CUDA, PyTorch, and TRELLIS.2 weights are staged in `data/runtime/`. Generation requires a GPU lease.
+- **Native MIT Offscreen 3D Renderer (`rocko_renderer`):** Renders `.obj`, `.glb`, `.gltf`, `.stl`, and procedural meshes directly to PNG in `beauty`, `clay`, `wireframe`, `normal`, and `depth` passes plus multi-frame turntables. Uses ModernGL when available and cleanly falls back to a deterministic Z-buffered software rasterizer (NumPy/Pillow or 100% pure-stdlib PNG).
+- **Native MIT WebGL2 PBR Viewport (`rocko_viewport`):** Offline Cook-Torrance GGX PBR + Studio Softbox IBL + Turntable Floor Grid + Contact AO + Wireframe/Normals modes with automatic Canvas2D fallback directly inside Agent Rocko's Canvas pane.
+- **Mesh LOD & Engine Budget Analyzer:** Pure-Python analyzer for STL, OBJ, GLTF, and GLB (including glTF 2.0 scene-graph instancing and transforms) with concrete polygon budgets and LOD targets.
+- **Optional 1-Click AI 3D Pipelines:** Isolated, off-`C:` installers with explicit license confirmation for [TRELLIS.2](https://github.com/microsoft/TRELLIS.2), TripoSR, UniRig, Hunyuan3D-2, HY-Motion 1.0, and NeRFStudio.
 
 ## Install in Agent Rocko
 
 1. Download or launch [**Agent Rocko**](https://github.com/aivrar/AgentRocko/releases/latest) ([agentrocko.com](https://agentrocko.com/)).
 2. Open **Apps → Discover**, search `rocko-3d-studio` (or `topic:agent-rocko-app`), and click **Install**.
-3. Click **Open in Canvas** to preview 3D meshes, open **3D Backends & Install** for 1-click runtime setup, or click **Render with Ashen Core** for offscreen shaded PNG renders.
+3. Click **Open in Canvas** to inspect 3D meshes in the native WebGL2 PBR viewport, click **Render 3D PNG** for instant offscreen renders, or open **3D Engines & Install** to set up optional GPU AI pipelines.
 
 ## Agent Tools & Handoff
 
-`asset_list`, `asset_save`, `preflight`, `generate_3d`, `mesh_preview`, `asset_export`, `runtime_status`, `backend_catalog`, `rig_plan`, `procedural_3d_generate`, `mesh_repair`, `mesh_budget_analyze`, `splat_inspect`, `ashen_render_plan`, `ashen_render_execute`, `backend_install`, `backend_install_status`, `backend_remove`, `backend_run`.
+`asset_list`, `asset_save`, `preflight`, `generate_3d`, `mesh_preview`, `asset_export`, `runtime_status`, `backend_catalog`, `rig_plan`, `procedural_3d_generate`, `mesh_repair`, `mesh_budget_analyze`, `splat_inspect`, `ashen_render_plan`, `rocko_render_execute`, `ashen_render_execute`, `backend_install`, `backend_install_status`, `backend_remove`, `backend_run`.
 
-- Input images are verified by `sha256` inside `data/inbox/` before generation.
+- Input images are verified by `sha256` inside `data/inbox/` before GPU generation.
 - `generate_3d` runs as a GPU-leased background job writing `model.glb`, preview geometry (`positions.f32`, `indices.u32`), and `meta.json` under `data/assets/<asset_id>/`.
-- `asset_export` returns verified path, SHA-256, and byte size for Agent Rocko's content store.
-- `procedural_3d_generate` creates a cube, pyramid, or hero `valkyrie_drone` PBR mesh as OBJ/glTF (and optionally attaches GLB + preview buffers to an asset). `rig_plan` plans UniRig skinning, `mesh_repair` inspects OBJ/STL topology, and `splat_inspect` reads PLY/SPLAT metadata.
-- `backend_install` / `backend_install_status` / `backend_remove` / `backend_run` manage 1-click installation, live log streaming, safe removal, and bounded execution across Ashen Engine (shared runtime) and all 6 GPU 3D backends.
+- `rocko_render_execute` renders shaded beauty/clay/wireframe/normal/depth PNGs and turntable sequences into `data/renders/` immediately with zero external installs.
+- `procedural_3d_generate` creates a cube, pyramid, or hero `valkyrie_drone` PBR mesh as OBJ/glTF (and optionally attaches GLB + preview buffers to an asset).
+- `backend_install` / `backend_install_status` / `backend_remove` / `backend_run` manage native MIT engines and all 6 optional GPU AI 3D pipelines. See the [tool guide](docs/SKILL.md) for all parameters and license/regional notes.
 
-### Render with Ashen Core
-
-Install Ashen Engine once (shared across 3D Studio and Motion Studio) with `backend_install(backend="ashen_core", accept_license=true)`, then call `ashen_render_execute` with `{"shape":"valkyrie_drone","size":2,"width":1280,"height":720}` or an existing mesh such as `{"relative_path":"data/inbox/chair.glb"}` to save a real shaded PNG in `data/renders/`.
-`ashen_render_plan` remains available for read-only offline planning. See the [tool guide](docs/SKILL.md) for all options and license/regional notes.
-
-Run the backend tests from the repository root.
+## Development & Tests
 
 ```sh
-python -m unittest discover -s rocko-3d-studio/tests -v
+ruff check src tests
+python -m pytest -q
+node --test tests/ui.test.mjs
 ```
 
 ---

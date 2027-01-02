@@ -1,5 +1,10 @@
 """SQLite helpers (tri_ tables). Each write also bumps the host state watermark in the same transaction."""
-import json, re, sqlite3, time, uuid
+import json
+import re
+import sqlite3
+import time
+import uuid
+from contextlib import closing
 from pathlib import Path
 
 ID_RE = re.compile(r"[0-9a-f]{32}")
@@ -59,6 +64,14 @@ def all_assets(conn):
         return []
 
 
+def count_assets(conn):
+    try:
+        row = conn.execute("SELECT COUNT(*) FROM tri_assets").fetchone()
+        return int(row[0]) if row else 0
+    except sqlite3.OperationalError:
+        return 0
+
+
 def _mark(conn, kind, aid):
     now = time.time_ns()
     row = conn.execute("SELECT state_json FROM app_state WHERE id=1").fetchone()
@@ -116,3 +129,17 @@ def set_status(conn, aid, status, sha=None):
     conn.execute("UPDATE tri_assets SET status=?,output_sha=COALESCE(?,output_sha),updated_ns=? WHERE id=?",
                  (status, sha, time.time_ns(), aid))
     return aid, None
+
+
+def bump_state(db_path, kind, ref=""):
+    """Atomically advance app_state.state_revision so the Agent Rocko host dispatches host.state.changed."""
+    if not db_path:
+        return
+    p = Path(db_path)
+    if not p.parent.is_dir():
+        return
+    try:
+        with closing(connect(db_path, False)) as conn:
+            write(conn, kind, lambda _c: (str(ref or ""), None))
+    except (sqlite3.OperationalError, OSError):
+        pass

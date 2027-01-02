@@ -8,6 +8,7 @@ let host = null;
 let assets = [];
 let selected = null;
 let loadedAssetId = null;
+let loadedAssetKey = null;
 let loadingPreview = false;
 let inspectorDirty = false;
 let backendStatuses = [];
@@ -185,6 +186,7 @@ async function loadPreviewMesh({ silent = false, resetCamera = false } = {}) {
     const indices = new Uint32Array(idx.buf);
     viewport.setMesh(positions, indices, matBytes, { resetCamera });
     loadedAssetId = targetAsset.id;
+    loadedAssetKey = `${targetAsset.id}:${targetAsset.revision}:${targetAsset.status}`;
     $('vp-label').textContent = targetAsset.name;
     if (badge) {
       badge.textContent = matBytes ? 'MULTI-PBR · READY' : 'STUDIO · READY';
@@ -246,8 +248,10 @@ async function refreshBackends({ silent = false } = {}) {
       }
     }
     const spEl = $('rt-shared-path');
-    if (spEl && sharedRuntimesDir) {
-      spEl.textContent = `Shared runtimes (3D + Motion + Game Studio): ${sharedRuntimesDir}`;
+    if (spEl) {
+      spEl.textContent = sharedRuntimesDir
+        ? `Built-in Native MIT 3D engines ready · Portable runtimes root: ${sharedRuntimesDir}`
+        : 'Built-in Native MIT 3D engines ready';
     }
     renderBackendsPanel();
     scheduleStatusPolling();
@@ -256,8 +260,16 @@ async function refreshBackends({ silent = false } = {}) {
   }
 }
 
-async function triggerAshenRender({ width = 1280, height = 720, samples = 1, sourceMode = 'selected', customPath = '' } = {}) {
-  const payload = { width, height, samples };
+async function triggerRockoRender({
+  width = 1280,
+  height = 720,
+  samples = 1,
+  passMode = 'beauty',
+  turntableFrames = 1,
+  sourceMode = 'selected',
+  customPath = '',
+} = {}) {
+  const payload = { width, height, samples, pass_mode: passMode, turntable_frames: turntableFrames };
   if (sourceMode === 'path') {
     if (!customPath) throw new Error('Enter a mesh path (data/inbox/..., data/procedural/..., or data/assets/.../model.glb).');
     payload.relative_path = customPath;
@@ -270,14 +282,14 @@ async function triggerAshenRender({ width = 1280, height = 720, samples = 1, sou
     payload.shape = 'valkyrie_drone';
     payload.size = 2;
   }
-  const result = await api('ashen_render_execute', payload, { timeoutMs: 320000 });
-  const outEl = $('ashen-render-out');
+  const result = await api('rocko_render_execute', payload, { timeoutMs: 320000 });
+  const outEl = $('rocko-render-out');
   if (outEl) outEl.textContent = JSON.stringify(result, null, 2);
   banner(
-    `Ashen Core rendered ${result.relative_path} (${result.width}x${result.height}, ${result.bytes.toLocaleString()} bytes, renderer: ${result.renderer_used}).`
+    `Rocko 3D rendered ${result.relative_path} (${result.width}x${result.height}, ${result.pass_mode}, ${result.bytes.toLocaleString()} bytes, renderer: ${result.renderer_used}).`
   );
   setDrawerNotice(
-    `Rendered ${result.relative_path} (${result.width}x${result.height}, ${result.bytes.toLocaleString()} bytes, ${result.renderer_used}).`
+    `Rendered ${result.relative_path} (${result.width}x${result.height}, ${result.pass_mode}, ${result.bytes.toLocaleString()} bytes, ${result.renderer_used}).`
   );
   return result;
 }
@@ -302,8 +314,11 @@ async function refresh({ preserveDirty = false } = {}) {
   }
   renderAssets();
 
-  if (selected && selected.status === 'ready' && loadedAssetId !== selected.id) {
-    await loadPreviewMesh({ silent: true, resetCamera: true });
+  if (selected && selected.status === 'ready') {
+    const nextKey = `${selected.id}:${selected.revision}:${selected.status}`;
+    if (loadedAssetKey !== nextKey) {
+      await loadPreviewMesh({ silent: true, resetCamera: loadedAssetId !== selected.id });
+    }
   }
 }
 
@@ -498,7 +513,12 @@ function renderBackendsPanel() {
     repoBadge.textContent = b.repo || b.backend;
     titleWrap.appendChild(repoBadge);
 
-    if (b.shared_runtime) {
+    if (b.native) {
+      const nativePill = document.createElement('span');
+      nativePill.className = 'pill pill-accent';
+      nativePill.textContent = 'NATIVE MIT';
+      titleWrap.appendChild(nativePill);
+    } else if (b.shared_runtime) {
       const sharedPill = document.createElement('span');
       sharedPill.className = 'pill pill-accent';
       sharedPill.textContent = 'SHARED';
@@ -535,131 +555,131 @@ function renderBackendsPanel() {
       card.appendChild(reg);
     }
 
-    const licLabel = document.createElement('label');
-    licLabel.className = 'backend-check';
-    const licCb = document.createElement('input');
-    licCb.type = 'checkbox';
-    licCb.checked = Boolean(licenseAcceptedMap.get(b.backend) || b.state === 'ready');
-    licCb.addEventListener('change', () => {
-      licenseAcceptedMap.set(b.backend, licCb.checked);
-    });
-    const licSpan = document.createElement('span');
-    licSpan.textContent = `I accept ${b.license || 'upstream'} license terms${b.regional_notice ? ' & regional eligibility' : ''}.`;
-    licLabel.append(licCb, licSpan);
-    card.appendChild(licLabel);
-
-    let torchCb = null;
-    if (b.gpu) {
-      const tLabel = document.createElement('label');
-      tLabel.className = 'backend-check';
-      torchCb = document.createElement('input');
-      torchCb.type = 'checkbox';
-      torchCb.checked = reuseTorchMap.has(b.backend) ? reuseTorchMap.get(b.backend) : true;
-      torchCb.addEventListener('change', () => {
-        reuseTorchMap.set(b.backend, torchCb.checked);
-      });
-      const tSpan = document.createElement('span');
-      tSpan.textContent = 'Reuse system PyTorch (--system-site-packages)';
-      tLabel.append(torchCb, tSpan);
-      card.appendChild(tLabel);
-    }
-
     const actions = document.createElement('div');
     actions.className = 'row';
 
-    const btnInstall = document.createElement('button');
-    btnInstall.type = 'button';
-    btnInstall.className = b.state === 'ready' ? 'btn btn-xs' : 'btn btn-xs btn-primary';
-    btnInstall.textContent =
-      b.state === 'installing' ? 'Installing…' : b.state === 'ready' ? 'Reinstall' : 'Install';
-    btnInstall.disabled = b.state === 'installing';
-    btnInstall.addEventListener('click', async () => {
-      const accepted = Boolean(licCb.checked);
-      licenseAcceptedMap.set(b.backend, accepted);
-      btnInstall.disabled = true;
-      setDrawerNotice(`Starting install for ${b.display_name || b.backend}…`);
-      try {
-        const res = await api('backend_install', {
-          backend: b.backend,
-          accept_license: accepted,
-          reuse_system_torch: torchCb ? Boolean(torchCb.checked) : false,
-          force: b.state === 'ready' || b.state === 'failed',
-          background: true,
-        }, { timeoutMs: 300000 });
-        setDrawerNotice(
-          `${b.display_name || b.backend}: ${res.state} (${res.phase || 'active'})${res.pid ? ` · pid ${res.pid}` : ''}.`
-        );
-        await refreshBackends({ silent: true });
-      } catch (err) {
-        setDrawerNotice(err.message, true);
-        btnInstall.disabled = false;
-      }
-    });
-    actions.appendChild(btnInstall);
-
-    const btnRemove = document.createElement('button');
-    btnRemove.type = 'button';
-    btnRemove.className = 'btn btn-xs btn-danger';
-    btnRemove.textContent = 'Remove';
-    btnRemove.disabled = b.state === 'not_installed' || b.state === 'installing';
-    btnRemove.addEventListener('click', async () => {
-      btnRemove.disabled = true;
-      setDrawerNotice(`Removing ${b.display_name || b.backend}…`);
-      try {
-        const res = await api('backend_remove', { backend: b.backend });
-        setDrawerNotice(
-          `Removed ${b.display_name || b.backend}.${res.warning ? ' ' + res.warning : ''}`
-        );
-        await refreshBackends({ silent: true });
-      } catch (err) {
-        setDrawerNotice(err.message, true);
-        await refreshBackends({ silent: true });
-      }
-    });
-    actions.appendChild(btnRemove);
-
-    if (b.backend === 'ashen_core') {
-      const btnRender = document.createElement('button');
-      btnRender.type = 'button';
-      btnRender.className = 'btn btn-xs';
-      btnRender.textContent = 'Render with Ashen Core';
-      btnRender.disabled = b.state !== 'ready';
-      btnRender.addEventListener('click', async () => {
-        btnRender.disabled = true;
-        setDrawerNotice('Rendering with Ashen Core…');
-        try {
-          await triggerAshenRender();
-        } catch (err) {
-          setDrawerNotice(err.message, true);
-        } finally {
-          btnRender.disabled = b.state !== 'ready';
-        }
-      });
-      actions.appendChild(btnRender);
-    } else if (b.backend === 'raysynapse_viewer') {
-      const btnStage = document.createElement('button');
-      btnStage.type = 'button';
-      btnStage.className = 'btn btn-xs';
-      btnStage.textContent = 'Stage in RaySynapse Viewer';
-      btnStage.disabled = b.state !== 'ready';
-      btnStage.addEventListener('click', async () => {
-        btnStage.disabled = true;
-        setDrawerNotice('Staging GLB in RaySynapse WebGPU Viewer…');
-        try {
-          const payload = { backend: 'raysynapse_viewer', timeout_seconds: 60 };
-          if (selected && selected.status === 'ready') {
-            payload.input_path = `data/assets/${selected.id}/model.glb`;
+    if (b.native) {
+      if (b.backend === 'rocko_renderer') {
+        const btnRender = document.createElement('button');
+        btnRender.type = 'button';
+        btnRender.className = 'btn btn-xs btn-primary';
+        btnRender.textContent = 'Render 3D PNG';
+        btnRender.addEventListener('click', async () => {
+          btnRender.disabled = true;
+          setDrawerNotice('Rendering with Rocko Native 3D Renderer…');
+          try {
+            await triggerRockoRender();
+          } catch (err) {
+            setDrawerNotice(err.message, true);
+          } finally {
+            btnRender.disabled = false;
           }
-          const res = await api('backend_run', payload, { timeoutMs: 120000 });
-          setDrawerNotice(`Staged RaySynapse WebGPU Viewer at ${res.output_dir}. ${res.stdout || ''}`);
-          banner(`Staged RaySynapse WebGPU Viewer at ${res.output_dir}.`);
+        });
+        actions.appendChild(btnRender);
+      } else if (b.backend === 'rocko_viewport') {
+        const btnStage = document.createElement('button');
+        btnStage.type = 'button';
+        btnStage.className = 'btn btn-xs btn-primary';
+        btnStage.textContent = 'Stage Native 3D Viewer';
+        btnStage.addEventListener('click', async () => {
+          btnStage.disabled = true;
+          setDrawerNotice('Staging GLB in Rocko Native 3D Viewport…');
+          try {
+            const payload = { backend: 'rocko_viewport', timeout_seconds: 60 };
+            if (selected && selected.status === 'ready') {
+              payload.input_path = `data/assets/${selected.id}/model.glb`;
+            }
+            const res = await api('backend_run', payload, { timeoutMs: 120000 });
+            setDrawerNotice(`Staged Rocko Native 3D Viewport at ${res.output_dir}. ${res.stdout || ''}`);
+            banner(`Staged Rocko Native 3D Viewport at ${res.output_dir}.`);
+          } catch (err) {
+            setDrawerNotice(err.message, true);
+          } finally {
+            btnStage.disabled = false;
+          }
+        });
+        actions.appendChild(btnStage);
+      }
+    } else {
+      const licLabel = document.createElement('label');
+      licLabel.className = 'backend-check';
+      const licCb = document.createElement('input');
+      licCb.type = 'checkbox';
+      licCb.checked = Boolean(licenseAcceptedMap.get(b.backend) || b.state === 'ready');
+      licCb.addEventListener('change', () => {
+        licenseAcceptedMap.set(b.backend, licCb.checked);
+      });
+      const licSpan = document.createElement('span');
+      licSpan.textContent = `I accept ${b.license || 'upstream'} license terms${b.regional_notice ? ' & regional eligibility' : ''}.`;
+      licLabel.append(licCb, licSpan);
+      card.appendChild(licLabel);
+
+      let torchCb = null;
+      if (b.gpu) {
+        const tLabel = document.createElement('label');
+        tLabel.className = 'backend-check';
+        torchCb = document.createElement('input');
+        torchCb.type = 'checkbox';
+        torchCb.checked = reuseTorchMap.has(b.backend) ? reuseTorchMap.get(b.backend) : true;
+        torchCb.addEventListener('change', () => {
+          reuseTorchMap.set(b.backend, torchCb.checked);
+        });
+        const tSpan = document.createElement('span');
+        tSpan.textContent = 'Reuse system PyTorch (--system-site-packages)';
+        tLabel.append(torchCb, tSpan);
+        card.appendChild(tLabel);
+      }
+
+      const btnInstall = document.createElement('button');
+      btnInstall.type = 'button';
+      btnInstall.className = b.state === 'ready' ? 'btn btn-xs' : 'btn btn-xs btn-primary';
+      btnInstall.textContent =
+        b.state === 'installing' ? 'Installing…' : b.state === 'ready' ? 'Reinstall' : 'Install';
+      btnInstall.disabled = b.state === 'installing';
+      btnInstall.addEventListener('click', async () => {
+        const accepted = Boolean(licCb.checked);
+        licenseAcceptedMap.set(b.backend, accepted);
+        btnInstall.disabled = true;
+        setDrawerNotice(`Starting install for ${b.display_name || b.backend}…`);
+        try {
+          const res = await api('backend_install', {
+            backend: b.backend,
+            accept_license: accepted,
+            reuse_system_torch: torchCb ? Boolean(torchCb.checked) : false,
+            force: b.state === 'ready' || b.state === 'failed',
+            background: true,
+          }, { timeoutMs: 300000 });
+          setDrawerNotice(
+            `${b.display_name || b.backend}: ${res.state} (${res.phase || 'active'})${res.pid ? ` · pid ${res.pid}` : ''}.`
+          );
+          await refreshBackends({ silent: true });
         } catch (err) {
           setDrawerNotice(err.message, true);
-        } finally {
-          btnStage.disabled = b.state !== 'ready';
+          btnInstall.disabled = false;
         }
       });
-      actions.appendChild(btnStage);
+      actions.appendChild(btnInstall);
+
+      const btnRemove = document.createElement('button');
+      btnRemove.type = 'button';
+      btnRemove.className = 'btn btn-xs btn-danger';
+      btnRemove.textContent = 'Remove';
+      btnRemove.disabled = b.state === 'not_installed' || b.state === 'installing';
+      btnRemove.addEventListener('click', async () => {
+        btnRemove.disabled = true;
+        setDrawerNotice(`Removing ${b.display_name || b.backend}…`);
+        try {
+          const res = await api('backend_remove', { backend: b.backend });
+          setDrawerNotice(
+            `Removed ${b.display_name || b.backend}.${res.warning ? ' ' + res.warning : ''}`
+          );
+          await refreshBackends({ silent: true });
+        } catch (err) {
+          setDrawerNotice(err.message, true);
+          await refreshBackends({ silent: true });
+        }
+      });
+      actions.appendChild(btnRemove);
     }
 
     card.appendChild(actions);
@@ -786,11 +806,11 @@ $('btn-runtime').addEventListener('click', () => {
 });
 $('btn-rt-refresh').addEventListener('click', () => refreshBackends().catch((e) => setDrawerNotice(e.message, true)));
 $('close-rt').addEventListener('click', () => { $('drawer-rt').hidden = true; });
-$('btn-ashen-quick').addEventListener('click', async () => {
-  const btn = $('btn-ashen-quick');
+$('btn-render-quick').addEventListener('click', async () => {
+  const btn = $('btn-render-quick');
   btn.disabled = true;
   try {
-    await triggerAshenRender();
+    await triggerRockoRender();
   } catch (e) {
     banner(e.message, true);
   } finally {
@@ -886,18 +906,22 @@ for (const form of document.querySelectorAll('.factory form')) {
       }
       return;
     }
-    if (tool === 'ashen_render_execute') {
+    if (tool === 'rocko_render_execute') {
       const mode = payload.source_mode || 'selected';
       const customPath = (payload.relative_path || '').trim();
+      const passMode = payload.pass_mode || 'beauty';
+      const turntableFrames = payload.turntable_frames || 1;
       delete payload.source_mode;
       delete payload.relative_path;
       button.disabled = true;
-      output.textContent = 'Rendering with Ashen Core…';
+      output.textContent = 'Rendering with Rocko Native 3D Renderer…';
       try {
-        await triggerAshenRender({
+        await triggerRockoRender({
           width: payload.width || 1280,
           height: payload.height || 720,
           samples: payload.samples || 1,
+          passMode,
+          turntableFrames,
           sourceMode: mode,
           customPath,
         });
@@ -932,7 +956,7 @@ for (const form of document.querySelectorAll('.factory form')) {
       if (tool === 'procedural_3d_generate' && result.relative_path) {
         if (result.format === 'obj') {
           $('repair-path').value = result.relative_path;
-          if ($('ashen-mesh-path')) $('ashen-mesh-path').value = result.relative_path;
+          if ($('render-mesh-path')) $('render-mesh-path').value = result.relative_path;
         }
         if ($('budget-mesh-path')) $('budget-mesh-path').value = result.relative_path;
       }

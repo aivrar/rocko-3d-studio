@@ -1,6 +1,7 @@
 """Rocko 3D Studio backend. Entry: invoke(tool, arguments, context). Never prints."""
 import base64
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -21,6 +22,7 @@ from store import Fail  # noqa: E402
 REF_RE = re.compile(r"(sha256:[0-9a-f]{64})?")
 OUT_FILES = ("model.glb", "positions.f32", "indices.u32", "meta.json")
 CHUNK = 18000  # 24000 base64 characters, multiple of 12
+ASSET_LIST_MAX_BYTES = 30000  # Keeps serialized asset_list well under 36 KiB / 40 KiB stdout limit
 
 
 def _int(a, k, lo, hi):
@@ -68,14 +70,7 @@ def _sha(path):
     with open(path, "rb") as f:
         for b in iter(lambda: f.read(1 << 20), b""):
             h.update(b)
-        fadvise = getattr(os, "posix_fadvise", None)
-        dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
-        if fadvise is not None and dontneed is not None:
-            try:
-                if os.fstat(f.fileno()).st_size >= (4 << 20):
-                    fadvise(f.fileno(), 0, 0, dontneed)
-            except (OSError, ValueError):
-                pass
+        runtimes.evict_page_cache(f)
     return h.hexdigest()
 
 
@@ -89,7 +84,10 @@ def _row(ctx, aid):
 
 def _check(row, data):
     issues, img, ref = [], None, row["image_ref"]
-    add = lambda lv, m: issues.append({"level": lv, "message": m})
+
+    def add(lv, m):
+        issues.append({"level": lv, "message": m})
+
     if not ref:
         add("error", "No source image attached")
     else:
@@ -110,11 +108,29 @@ def _check(row, data):
     return issues, img, miss
 
 
+def _json_worst_case_bytes(obj):
+    a_len = len(json.dumps(obj, ensure_ascii=True, separators=(",", ":")).encode("utf-8"))
+    u_len = len(json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    return max(a_len, u_len)
+
+
 def asset_list(a, ctx):
     with closing(store.connect(ctx["db_path"], True)) as c:
         rows = store.all_assets(c)
+        total_count = store.count_assets(c)
     cols = ("id", "name", "image_ref", "status", "revision", "seed", "steps", "texture_size", "target_faces")
-    return {"assets": [{k: r[k] for k in cols} for r in rows]}
+    budget = ASSET_LIST_MAX_BYTES - 256  # Reserve wrapper overhead
+    used = 0
+    items = []
+    for r in rows:
+        item = {k: r[k] for k in cols}
+        item_bytes = _json_worst_case_bytes(item) + 1
+        if items and used + item_bytes > budget:
+            break
+        items.append(item)
+        used += item_bytes
+    truncated = len(items) < total_count
+    return {"assets": items, "truncated": truncated, "total_count": total_count}
 
 
 def asset_save(a, ctx):
@@ -254,7 +270,8 @@ def rig_plan(a, ctx):
 TOOLS = {f.__name__: f for f in (asset_list, asset_save, preflight, generate_3d, mesh_preview,
                                  asset_export, runtime_status, rig_plan, factory.backend_catalog,
                                  factory.procedural_3d_generate, factory.mesh_repair, factory.splat_inspect,
-                                 factory.ashen_render_plan, factory.ashen_render_execute,
+                                 factory.ashen_render_plan, factory.rocko_render_execute,
+                                 factory.ashen_render_execute,
                                  mesh_budget.mesh_budget_analyze,
                                  runtimes.backend_install, runtimes.backend_install_status,
                                  runtimes.backend_remove, runtimes.backend_run)}

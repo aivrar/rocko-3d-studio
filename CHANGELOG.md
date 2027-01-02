@@ -2,6 +2,17 @@
 
 All notable releases of **Rocko 3D Studio** are documented here.
 
+## `v0.5.0`
+
+- **100% Native MIT 3D Engines (`rocko_renderer` & `rocko_viewport`):** Replaces external third-party indie renderer/viewer installs with two built-in MIT engines ready immediately with zero external downloads:
+  - `rocko_renderer` (`src/rocko_renderer.py`, with a thin compatibility shim in `src/ashen_renderer.py`): headless offscreen 3D renderer supporting `.obj`, `.glb`, `.gltf`, `.stl`, and procedural meshes with **beauty**, **clay**, **wireframe**, **normal**, and **depth** passes plus **turntable** frame sequences (`1..72` frames + optional FFmpeg MP4), attempting ModernGL when available and cleanly falling back to a deterministic Z-buffered software rasterizer (NumPy/Pillow or 100% pure-stdlib zlib PNG).
+  - `rocko_viewport`: native offline WebGL2 Cook-Torrance GGX PBR + Studio Softbox IBL + Turntable Floor Grid + Canvas2D fallback backed directly by `ui/viewport3d.js`.
+  - Preserves full backwards compatibility: legacy `ashen_core`, `raysynapse_viewer`, and `raysynapse` requests to `backend_install_status`, `backend_install`, `backend_run`, and `ashen_render_execute` route cleanly to `rocko_renderer` / `rocko_viewport` with an explicit `"migrated_from"` field (never downloading removed third-party repos), while `backend_remove` remains able to safely clean up any leftover legacy `_shared_runtimes/ashen_core` or `_shared_runtimes/raysynapse` directory on disk.
+  - Retains all 6 optional 1-click GPU AI 3D pipelines (`trellis2`, `triposr`, `unirig`, `hunyuan3d2`, `hy_motion`, `nerfstudio`) strictly off `C:`.
+- **Zero Base Pip Dependencies:** Removes unused `PyYAML==6.0.3` from `rocko-app.json` (`python.requirements = []`).
+- **Windows Process Liveness Safety (`_is_pid_alive`):** Uses `ctypes.WinDLL("kernel32", use_last_error=True).OpenProcess(0x1000, ...)` + `GetExitCodeProcess` (`STILL_ACTIVE == 259`) + `ERROR_ACCESS_DENIED (5) -> True` on Windows; strictly keeps `os.kill(pid, 0)` POSIX-only.
+- **Live Canvas Auto-Sync & Hardening:** Advances `app_state.state_revision` across all mutating/render/backend tools (`store.bump_state`), reloads updated asset revisions seamlessly in `ui/app.js` without F5 refresh while preserving unsaved inspector edits, adds stale `.tmp` pruning (`> 24h`) and `POSIX_FADV_DONTNEED` page-cache eviction, and adds `tests/ui.test.mjs` Node UI & CSP contract suite.
+
 ## `v0.4.5`
 
 - **glTF 2.0 Scene-Graph Instancing & World Transforms (`mesh_budget_analyze`):** Recursively traverses the active glTF scene's `nodes` composing parent→child `matrix` and TRS (`translation`/`rotation`/`scale`) transforms, accumulating instanced triangle counts and transformed world bounding extents per instance while computing manifold/watertight topology per unique mesh (falling back cleanly to raw `meshes` when `scenes`/`nodes` are absent).

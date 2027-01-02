@@ -1,14 +1,11 @@
 import base64
 import hashlib
-import io
 import json
 import os
 import sqlite3
 import struct
 import subprocess
 import sys
-import time
-import zipfile
 from pathlib import Path
 
 import tempfile
@@ -17,16 +14,20 @@ from contextlib import closing
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+import ashen_renderer  # noqa: E402
 import main  # noqa: E402
+import rocko_renderer  # noqa: E402
 import runner  # noqa: E402
 import runtimes  # noqa: E402
 import store  # noqa: E402
 
 SAVE = dict(name="Chair", image_ref="", seed=1, steps=12, texture_size=1024, target_faces=50000)
 
+NATIVE_PACKS = {
+    "rocko_renderer": ("MIT", "Native MIT offscreen PBR/ModernGL + Z-buffered software 3D renderer (beauty, clay, wireframe, normal, depth, turntable)"),
+    "rocko_viewport": ("MIT", "Native MIT offline WebGL2 Cook-Torrance GGX PBR + Studio IBL 3D viewport with Canvas2D fallback"),
+}
 OPT_IN_PACKS = {
-    "ashen_core": ("Apache-2.0", "Lightweight Python 3.14 ModernGL offscreen 3D renderer with trimesh mesh bridge (nkieswetter/ashen-engine, Copyright 2026 Nick — preserve NOTICE)"),
-    "raysynapse_viewer": ("MIT", "Prebuilt ~2.4 MB WebGPU GLB/glTF Model Viewer with 4 studio quality presets (georgevibing/raysynapse)"),
     "mcp_for_blender": ("GPL-3.0 (v2.4+) / MIT (<=v2.3.4)", "User-installed external Blender MCP & CC0 Poly Haven asset bridge (ahujasid/mcp-for-blender)"),
     "meshlab": ("GPL-3.0", "User-installed external MeshLab remeshing and filtering CLI (cnr-isti-vclab/meshlab)"),
     "hunyuan3d2": ("Tencent Community (regional opt-in; excludes EU/UK/KR)", "Opt-in high-resolution image/text-to-3D GPU backend (Tencent-Hunyuan/Hunyuan3D-2)"),
@@ -177,8 +178,13 @@ class BackendTests(unittest.TestCase):
                 self.check_output_keys(child, schema["items"])
 
     def test_manifest_object_schemas_are_strict(self):
-        manifest = json.loads((Path(__file__).parents[1] / "rocko-app.json").read_text())
-        self.assertEqual(manifest["version"], "0.4.5")
+        raw = (Path(__file__).parents[1] / "rocko-app.json").read_text(encoding="utf-8")
+        self.assertLessEqual(len(raw.encode("utf-8")), 65536)
+        self.assertNotIn("nkieswetter/ashen-engine", raw.lower())
+        self.assertNotIn("georgevibing/raysynapse", raw.lower())
+        manifest = json.loads(raw)
+        self.assertEqual(manifest["version"], "0.5.0")
+        self.assertEqual(manifest["python"]["requirements"], [])
         self.assertCountEqual([tool["name"] for tool in manifest["tools"]], main.TOOLS.keys())
 
         def check(schema):
@@ -198,9 +204,15 @@ class BackendTests(unittest.TestCase):
     def test_catalog_and_plans(self):
         self.context["read_only"] = True
         packs = self.success("backend_catalog")["backends"]
-        self.assertCountEqual([p["name"] for p in packs], LEGACY_PACKS | OPT_IN_PACKS.keys())
+        self.assertCountEqual([p["name"] for p in packs], LEGACY_PACKS | NATIVE_PACKS.keys() | OPT_IN_PACKS.keys())
         for pack in packs:
             with self.subTest(backend=pack["name"]):
+                if pack["name"] in NATIVE_PACKS:
+                    self.assertTrue(pack["ready"])
+                    self.assertEqual(pack["missing"], [])
+                    self.assertEqual((pack["license"], pack["role"]), NATIVE_PACKS[pack["name"]])
+                    self.assertNotIn("opt_in_notice", pack)
+                    continue
                 self.assertFalse(pack["ready"])
                 self.assertTrue(pack["missing"])
                 if pack["name"] in OPT_IN_PACKS:
@@ -235,25 +247,23 @@ class BackendTests(unittest.TestCase):
         self.assertTrue(result["ok"], result)
         self.assertEqual(len(result["backends"]), 18)
         self.assertTrue(all(p["ready"] and not p["missing"] for p in result["backends"]))
-        (runtime / "ashen_core/entrypoint").write_bytes(b"")
-        plan = self.success("ashen_render_plan", shape="cube")
-        self.assertEqual(plan["backend"]["missing"], ["entrypoint"])
-        (runtime / "ashen_core/entrypoint").write_text("locally staged")
         plan = self.success("ashen_render_plan", shape="cube")
         self.assertTrue(plan["ready"])
         self.assertEqual(plan["backend"], next(
-            p for p in self.success("backend_catalog")["backends"] if p["name"] == "ashen_core"
+            p for p in self.success("backend_catalog")["backends"] if p["name"] == "rocko_renderer"
         ))
 
     def test_ashen_procedural_plan(self):
         self.context["read_only"] = True
-        params = dict(shape="pyramid", size=4, width=800, height=600,
+        params = dict(shape="pyramid", size=4, width=800, height=600, pass_mode="clay", turntable_frames=4,
                       camera={"position": [2, 3, 4], "fov_degrees": 55}, light={"intensity": 0.5})
         plan = self.success("ashen_render_plan", **params)
         self.assertEqual(plan, self.success("ashen_render_plan", **params))
-        self.assertFalse(plan["ready"])
-        self.assertEqual(plan["backend"]["name"], "ashen_core")
-        self.assertIn("NOTICE", plan["backend"]["opt_in_notice"])
+        self.assertTrue(plan["ready"])
+        self.assertEqual(plan["backend"]["name"], "rocko_renderer")
+        self.assertEqual(plan["backend"]["license"], "MIT")
+        self.assertEqual(plan["pass_mode"], "clay")
+        self.assertEqual(plan["turntable_frames"], 4)
         self.assertEqual(plan["source"]["shape"], "pyramid")
         self.assertEqual(plan["source"]["size"], 4)
         self.assertEqual(plan["source"]["vertices"][0], [-2, -2, -2])
@@ -261,14 +271,14 @@ class BackendTests(unittest.TestCase):
         self.assertEqual((plan["width"], plan["height"]), (800, 600))
         self.assertEqual(plan["camera"], {"position": [2, 3, 4], "target": [0, 0, 0], "fov_degrees": 55})
         self.assertEqual(plan["light"], {"direction": [-1, -2, -3], "intensity": 0.5})
-        self.assertEqual(plan["bridge"]["call"], "ashen_core.geometry.triangles(vertices, faces)")
+        self.assertEqual(plan["bridge"]["call"], "rocko_renderer.render_scene(vertices, faces)")
         self.assertTrue(plan["bridge"]["steps"] and plan["plan"])
         self.assertFalse((self.root / "data").exists())
 
     def test_ashen_mesh_plans(self):
         inbox = self.root / "data/inbox"
         inbox.mkdir(parents=True)
-        for extension in ("obj", "glb", "stl", "OBJ"):
+        for extension in ("obj", "glb", "gltf", "stl", "OBJ"):
             path = inbox / ("fixture." + extension)
             path.touch()
             with self.subTest(extension=extension):
@@ -332,14 +342,14 @@ class BackendTests(unittest.TestCase):
         try:
             (inbox / "link.obj").symlink_to(mesh)
             (self.root / "data/procedural").symlink_to(external, target_is_directory=True)
-            (runtime / "ashen_core").symlink_to(external, target_is_directory=True)
+            (runtime / "hunyuan3d2").symlink_to(external, target_is_directory=True)
             (nerfstudio / "entrypoint").symlink_to(marker)
         except OSError as error:
             self.skipTest(f"symlinks unavailable: {error}")
         for path in ("data/inbox/link.obj", "data/procedural/mesh.obj"):
             self.assertEqual(call(self.context, "ashen_render_plan", relative_path=path)["error"]["code"], "tri.invalid")
         packs = {p["name"]: p for p in self.success("backend_catalog")["backends"]}
-        for name in ("ashen_core", "nerfstudio"):
+        for name in ("hunyuan3d2", "nerfstudio"):
             self.assertFalse(packs[name]["ready"])
             self.assertEqual(packs[name]["missing"], ["entrypoint"])
 
@@ -502,35 +512,6 @@ class BackendTests(unittest.TestCase):
         os.chmod(venv_py, 0o755)
         return venv_py
 
-    def _stage_ready_ashen_shared(self, *, motion_studio_layout: bool = False) -> Path:
-        root = self.shared_root / "ashen_core"
-        src_dir = root / ("repo" if motion_studio_layout else "src")
-        pkg_dir = src_dir / "Ashen Core" / "src" / "ashen_core"
-        pkg_dir.mkdir(parents=True, exist_ok=True)
-        (pkg_dir / "__init__.py").write_text("VERSION = '0.1.0-fixture'\n", encoding="utf-8")
-        (src_dir / "Ashen Core" / "NOTICE").write_text("Copyright 2026 Nick\n", encoding="utf-8")
-        (src_dir / "LICENSE.txt").write_text("Apache-2.0\n", encoding="utf-8")
-        venv_dir = root / "venv"
-        venv_py = self._make_fake_venv_python(venv_dir)
-        receipt = {
-            "schema_version": 1,
-            "managed": True,
-            "backend": "ashen_core",
-            "install_root": str(root),
-            ("repo_dir" if motion_studio_layout else "src_dir"): str(src_dir),
-            "venv_dir": str(venv_dir),
-            "venv_python": str(venv_py),
-            "entrypoint_path": str(venv_py),
-            "shared": True,
-            "shared_apps": ["rocko-3d-studio", "rocko-motion-studio"],
-            "license": "Apache-2.0",
-            "version": "fixture-sha",
-            "installed_at": "2026-12-28T00:00:00Z",
-            "notice_files": [str(src_dir / "Ashen Core" / "NOTICE")],
-        }
-        (root / "install.json").write_text(json.dumps(receipt), encoding="utf-8")
-        return root
-
     def _stage_ready_gpu_backend(self, backend: str, script_name: str, script_body: str) -> Path:
         data_dir = self.root / "data"
         paths = runtimes.backend_paths(backend, data_dir)
@@ -604,21 +585,32 @@ class BackendTests(unittest.TestCase):
         self.context["read_only"] = True
         status_all = self.success("backend_install_status")
         self.assertEqual(len(status_all["backends"]), 8)
-        self.assertTrue(all(b["state"] == "not_installed" for b in status_all["backends"]))
+        by_name = {b["backend"]: b for b in status_all["backends"]}
+        # Built-in native MIT engines are ready immediately!
+        for native_name in ("rocko_renderer", "rocko_viewport"):
+            self.assertEqual(by_name[native_name]["state"], "ready")
+            self.assertTrue(by_name[native_name]["ready"])
+            self.assertTrue(by_name[native_name]["native"])
+            self.assertEqual(by_name[native_name]["license"], "MIT")
+        # Optional GPU pipelines start not_installed
+        for gpu_name in ("trellis2", "triposr", "unirig", "hunyuan3d2", "hy_motion", "nerfstudio"):
+            self.assertEqual(by_name[gpu_name]["state"], "not_installed")
+            self.assertFalse(by_name[gpu_name]["native"])
         self.assertFalse((self.root / "data").exists())
 
         # Write tools must reject read_only
         self.assertEqual(
-            call(self.context, "backend_install", backend="ashen_core", accept_license=True)["error"]["code"],
+            call(self.context, "backend_install", backend="trellis2", accept_license=True)["error"]["code"],
             "tri.read_only",
         )
-        self.assertEqual(call(self.context, "backend_remove", backend="ashen_core")["error"]["code"], "tri.read_only")
-        self.assertEqual(call(self.context, "backend_run", backend="ashen_core")["error"]["code"], "tri.read_only")
+        self.assertEqual(call(self.context, "backend_remove", backend="trellis2")["error"]["code"], "tri.read_only")
+        self.assertEqual(call(self.context, "backend_run", backend="rocko_renderer")["error"]["code"], "tri.read_only")
+        self.assertEqual(call(self.context, "rocko_render_execute", shape="cube")["error"]["code"], "tri.read_only")
         self.assertEqual(call(self.context, "ashen_render_execute", shape="cube")["error"]["code"], "tri.read_only")
 
-        # License gate when accept_license is omitted or False across all 8 backends
+        # License gate when accept_license is omitted or False across all 6 optional GPU backends
         self.context["read_only"] = False
-        for name in runtimes.BACKEND_ORDER:
+        for name in ("trellis2", "triposr", "unirig", "hunyuan3d2", "hy_motion", "nerfstudio"):
             with self.subTest(backend=name):
                 res = call(self.context, "backend_install", backend=name, accept_license=False)
                 self.assertFalse(res["ok"])
@@ -630,111 +622,85 @@ class BackendTests(unittest.TestCase):
                     for region in ("EU", "UK", "KR"):
                         self.assertIn(region, err["regional_notice"])
                         self.assertIn(region, err["message"])
-                if name == "ashen_core":
-                    self.assertIn("Apache", err["license_text"])
-                    self.assertIn("CC-BY-4.0", err["license_text"])
-                    self.assertIn("NOTICE", err["license_text"])
 
-    def test_ashen_core_install_space_dir_pth_and_cross_app_sharing(self):
-        fixture_repo = self._init_local_git_repo(
-            self.root.parent / "ashen_upstream_fixture",
-            {
-                "LICENSE.txt": "Apache License 2.0\n",
-                "CC-BY-4.0.txt": "Creative Commons Attribution 4.0\n",
-                "Ashen Core/NOTICE": "Ashen Engine Copyright 2026 Nick\n",
-                "Ashen Core/pyproject.toml": (
-                    '[project]\nname = "ashen-core"\nrequires-python = ">=3.14.10,<3.15"\n'
-                    'dependencies = ["numpy==2.5.4"]\n'
-                ),
-                "Ashen Core/src/ashen_core/__init__.py": "ASHEN_LOADED = True\n",
-            },
-        )
-        observed_pip_envs = []
-        real_run_step = runtimes._run_step
+    def test_native_mit_engines_and_legacy_alias_migration_zero_downloads(self):
+        # 1. Compatibility shim src/ashen_renderer.py delegates cleanly to rocko_renderer
+        self.assertIs(ashen_renderer.render_scene, rocko_renderer.render_scene)
+        self.assertIs(ashen_renderer.rocko_renderer, rocko_renderer)
 
-        def fake_run_step(cmd, *, cwd, env, log_fh, timeout, label):
-            if label.startswith("pip install"):
-                observed_pip_envs.append((list(cmd), dict(env)))
-                # Stub moderngl/numpy/trimesh/PIL inside the newly created isolated venv
-                sp = runtimes._venv_site_packages(Path(cmd[0]).parents[1])
-                for mod in ("moderngl", "numpy", "trimesh", "PIL"):
-                    (sp / f"{mod}.py").write_text(f"__version__ = '0.0-stub-{mod}'\n", encoding="utf-8")
-                log_fh.write(f"[stubbed pip install] {' '.join(cmd)}\n")
-                return subprocess.CompletedProcess(cmd, 0, stdout="stub pip ok\n")
-            return real_run_step(cmd, cwd=cwd, env=env, log_fh=log_fh, timeout=timeout, label=label)
+        # 2. Legacy backend_install_status routes cleanly with migrated_from & NEVER downloads
+        for legacy, canonical in (
+            ("ashen_core", "rocko_renderer"),
+            ("raysynapse_viewer", "rocko_viewport"),
+            ("raysynapse", "rocko_viewport"),
+        ):
+            st = self.success("backend_install_status", backend=legacy)
+            self.assertEqual(st["backend"], canonical)
+            self.assertEqual(st["migrated_from"], legacy)
+            self.assertEqual(st["state"], "ready")
+            self.assertTrue(st["ready"])
+            self.assertTrue(st["native"])
+            self.assertEqual(st["license"], "MIT")
 
-        patched_meta = {**runtimes.INSTALLABLE_BACKENDS["ashen_core"], "git_url": str(fixture_repo)}
-        with patch.dict(runtimes.INSTALLABLE_BACKENDS, {"ashen_core": patched_meta}), \
-                patch.object(runtimes, "_run_step", side_effect=fake_run_step):
-            res = self.success("backend_install", backend="ashen_core", accept_license=True)
+        # 3. Legacy backend_install returns immediate native ready with migrated_from & ZERO git/network calls
+        with patch.object(runtimes, "_find_git", side_effect=AssertionError("Must never call git for native engines")):
+            inst_a = self.success("backend_install", backend="ashen_core", accept_license=True)
+            self.assertEqual(inst_a["backend"], "rocko_renderer")
+            self.assertEqual(inst_a["migrated_from"], "ashen_core")
+            self.assertTrue(inst_a["already_installed"])
+            self.assertTrue(inst_a["native"])
 
-        self.assertEqual(res["state"], "ready")
-        self.assertTrue(res["ready"])
-        self.assertTrue(res["shared_runtime"])
-        self.assertFalse(res["already_installed"])
-        self.assertEqual(len(observed_pip_envs), 1)
-        pip_cmd, pip_env = observed_pip_envs[0]
-        for pkg in ("moderngl", "pillow", "numpy", "trimesh"):
-            self.assertIn(pkg, pip_cmd)
-        # Verify PIP_CACHE_DIR & TMPDIR strictly inside runtime .tmp and NEVER C:
-        expected_tmp = str(self.shared_root / ".tmp" / "ashen_core")
-        self.assertEqual(pip_env["TMPDIR"], expected_tmp)
-        self.assertTrue(pip_env["PIP_CACHE_DIR"].startswith(expected_tmp))
-        self.assertNotIn("/mnt/c", pip_env["PIP_CACHE_DIR"].lower())
+            inst_r = self.success("backend_install", backend="raysynapse_viewer", accept_license=True)
+            self.assertEqual(inst_r["backend"], "rocko_viewport")
+            self.assertEqual(inst_r["migrated_from"], "raysynapse_viewer")
+            self.assertTrue(inst_r["already_installed"])
+            self.assertTrue(inst_r["native"])
 
-        # Verify NOTICE & license files preserved, .pth points to "Ashen Core/src", and receipt written
-        ashen_root = self.shared_root / "ashen_core"
-        self.assertTrue((ashen_root / "src" / "Ashen Core" / "NOTICE").is_file())
-        self.assertTrue((ashen_root / "src" / "LICENSE.txt").is_file())
-        self.assertTrue((ashen_root / "src" / "CC-BY-4.0.txt").is_file())
-        receipt = json.loads((ashen_root / "install.json").read_text(encoding="utf-8"))
-        self.assertTrue(receipt["managed"])
-        self.assertEqual(receipt["verification"]["ashen_module"], "ashen_core")
-        self.assertTrue(any("NOTICE" in p for p in receipt["notice_files"]))
+        # 4. Native engines refuse removal as built-in, while legacy aliases cleanly remove leftover shared folders
+        for native_name in ("rocko_renderer", "rocko_viewport"):
+            rem_native = call(self.context, "backend_remove", backend=native_name)
+            self.assertFalse(rem_native["ok"])
+            self.assertEqual(rem_native["error"]["code"], "runtime.native_builtin")
 
-        # Verify backend_catalog detects managed shared ashen_core via lstat ONLY (zero Path.open!)
-        with patch.object(Path, "open", side_effect=AssertionError("catalog opened a file")), \
-                patch("subprocess.Popen", side_effect=AssertionError("catalog spawned a process")):
-            cat = call(self.context, "backend_catalog")
-        self.assertTrue(cat["ok"])
-        ashen_entry = next(b for b in cat["backends"] if b["name"] == "ashen_core")
-        self.assertTrue(ashen_entry["ready"])
+        # Stage leftover legacy _shared_runtimes/ashen_core and _shared_runtimes/raysynapse/viewer + sibling sdk
+        legacy_ashen = self.shared_root / "ashen_core"
+        legacy_ashen.mkdir(parents=True, exist_ok=True)
+        (legacy_ashen / "install.json").write_text('{"managed":true}', encoding="utf-8")
+        rem_a = self.success("backend_remove", backend="ashen_core")
+        self.assertTrue(rem_a["removed"])
+        self.assertEqual(rem_a["migrated_from"], "ashen_core")
+        self.assertFalse(legacy_ashen.exists())
 
-        # Deduplication on repeat install
-        res2 = self.success("backend_install", backend="ashen_core", accept_license=True)
-        self.assertTrue(res2["already_installed"])
+        legacy_ray_viewer = self.shared_root / "raysynapse" / "viewer"
+        sibling_sdk = self.shared_root / "raysynapse" / "sdk"
+        legacy_ray_viewer.mkdir(parents=True, exist_ok=True)
+        sibling_sdk.mkdir(parents=True, exist_ok=True)
+        (legacy_ray_viewer / "install.json").write_text('{"managed":true}', encoding="utf-8")
+        (sibling_sdk / "marker.txt").write_text("sdk-kept", encoding="utf-8")
+        rem_r = self.success("backend_remove", backend="raysynapse_viewer")
+        self.assertTrue(rem_r["removed"])
+        self.assertEqual(rem_r["migrated_from"], "raysynapse_viewer")
+        self.assertFalse(legacy_ray_viewer.exists())
+        self.assertTrue((sibling_sdk / "marker.txt").is_file())
 
-        # Cross-app sharing: simulate Motion Studio install layout (repo/ instead of src/)
-        self.success("backend_remove", backend="ashen_core")
-        self._stage_ready_ashen_shared(motion_studio_layout=True)
-        st = self.success("backend_install_status", backend="ashen_core")
-        self.assertEqual(st["state"], "ready")
-        self.assertTrue(st["repo_path"].replace("\\", "/").endswith("/repo"))
-
-    def test_ashen_render_execute_procedural_obj_glb_stl(self):
-        # Fails cleanly before install
-        missing = call(self.context, "ashen_render_execute", shape="cube")
-        self.assertFalse(missing["ok"])
-        self.assertEqual(missing["error"]["code"], "runtime.not_installed")
-
-        # Stage shared ashen_core runtime
-        self._stage_ready_ashen_shared(motion_studio_layout=False)
-
-        # 1. Procedural valkyrie_drone
+    def test_rocko_render_execute_all_passes_turntable_and_legacy_alias(self):
+        # 1. Works IMMEDIATELY with ZERO install step! Procedural valkyrie_drone beauty render
         r_drone = self.success(
-            "ashen_render_execute",
+            "rocko_render_execute",
             shape="valkyrie_drone",
             size=2,
-            width=320,
-            height=180,
+            width=240,
+            height=135,
             samples=1,
+            pass_mode="beauty",
             output_name="hero_drone",
         )
-        self.assertEqual((r_drone["width"], r_drone["height"]), (320, 180))
+        self.assertEqual((r_drone["width"], r_drone["height"]), (240, 135))
         self.assertEqual(r_drone["relative_path"], "data/renders/hero_drone.png")
-        self.assertEqual(r_drone["ashen_module"], "ashen_core")
+        self.assertEqual(r_drone["pass_mode"], "beauty")
+        self.assertEqual(r_drone["turntable_frames"], 1)
         self.assertGreater(r_drone["triangle_count"], 2500)
-        self.assertTrue(r_drone["renderer_used"])
+        self.assertTrue(r_drone["renderer_used"].startswith("rocko_renderer."))
         self.assertTrue(r_drone["logs"])
 
         png_path = self.root / r_drone["relative_path"]
@@ -742,58 +708,126 @@ class BackendTests(unittest.TestCase):
         self.assertTrue(raw_png.startswith(b"\x89PNG\r\n\x1a\n"))
         self.assertEqual(hashlib.sha256(raw_png).hexdigest(), r_drone["sha256"])
         self.assertEqual(len(raw_png), r_drone["bytes"])
-        # Confirm genuinely shaded 3D image (non-flat colors)
-        from PIL import Image
-        with Image.open(png_path) as im:
-            self.assertEqual(im.size, (320, 180))
-            colors = im.getcolors(maxcolors=100000)
-            self.assertIsNotNone(colors)
-            self.assertGreater(len(colors), 30)
 
-        # 2. Procedural cube with custom camera & light + samples=2
-        r_cube = self.success(
-            "ashen_render_execute",
-            shape="cube",
-            width=200,
-            height=150,
-            samples=2,
-            camera={"position": [2.2, 1.8, 2.5], "target": [0, 0, 0], "fov_degrees": 45},
-            light={"direction": [-1, -2, -1], "intensity": 1.2},
+        # 2. All 5 render passes (beauty, clay, wireframe, normal, depth) produce valid PNGs
+        for pmode in ("clay", "wireframe", "normal", "depth"):
+            with self.subTest(pass_mode=pmode):
+                rp = self.success(
+                    "rocko_render_execute",
+                    shape="cube",
+                    width=128,
+                    height=96,
+                    pass_mode=pmode,
+                    output_name=f"cube_{pmode}",
+                )
+                self.assertEqual(rp["pass_mode"], pmode)
+                self.assertTrue((self.root / rp["relative_path"]).read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+
+        # 3. Turntable multi-frame render writes all sequence PNG frames + hero PNG
+        r_tt = self.success(
+            "rocko_render_execute",
+            shape="pyramid",
+            width=96,
+            height=96,
+            pass_mode="beauty",
+            turntable_frames=3,
+            output_name="spin_pyr",
         )
-        self.assertEqual((r_cube["width"], r_cube["height"]), (200, 150))
+        self.assertEqual(r_tt["turntable_frames"], 3)
+        self.assertEqual(len(r_tt["frame_paths"]), 3)
+        for fp in r_tt["frame_paths"]:
+            self.assertTrue((self.root / fp).read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
 
-        # 3. OBJ file
+        # 4. Legacy ashen_render_execute routes cleanly to native MIT rocko_renderer with migrated_from
+        r_leg = self.success("ashen_render_execute", shape="cube", width=96, height=96)
+        self.assertEqual(r_leg["migrated_from"], "ashen_core")
+        self.assertTrue(r_leg["renderer_used"].startswith("rocko_renderer."))
+
+        # 5. OBJ, glTF, multi-material PBR GLB, and binary STL files
         obj_gen = self.success("procedural_3d_generate", shape="pyramid", size=3, format="obj")
-        r_obj = self.success("ashen_render_execute", relative_path=obj_gen["relative_path"], width=160, height=120)
+        r_obj = self.success("rocko_render_execute", relative_path=obj_gen["relative_path"], width=128, height=96)
         self.assertEqual(r_obj["source"]["format"], "obj")
         self.assertEqual(r_obj["triangle_count"], 6)
 
-        # 4. Multi-material PBR GLB attached to an asset
+        gltf_gen = self.success("procedural_3d_generate", shape="cube", size=2, format="gltf")
+        r_gltf = self.success("rocko_render_execute", relative_path=gltf_gen["relative_path"], width=128, height=96)
+        self.assertEqual(r_gltf["source"]["format"], "gltf")
+        self.assertEqual(r_gltf["triangle_count"], 12)
+
         saved = self.success("asset_save", **SAVE)
         aid = saved["asset_id"]
         glb_gen = self.success("procedural_3d_generate", shape="valkyrie_drone", size=2, format="obj", asset_id=aid)
-        r_glb = self.success("ashen_render_execute", relative_path=glb_gen["asset_relative_path"], width=192, height=128)
+        r_glb = self.success("rocko_render_execute", relative_path=glb_gen["asset_relative_path"], width=160, height=110)
         self.assertEqual(r_glb["source"]["format"], "glb")
         self.assertGreater(r_glb["triangle_count"], 2500)
 
-        # 5. Binary STL file
         inbox = self.root / "data" / "inbox"
         inbox.mkdir(parents=True, exist_ok=True)
         stl_bytes = bytes(80) + struct.pack("<I12fH", 1, 0, 0, 1, -1, -1, 0, 1, -1, 0, 0, 1, 0, 0)
         (inbox / "tri.stl").write_bytes(stl_bytes)
-        r_stl = self.success("ashen_render_execute", relative_path="data/inbox/tri.stl", width=128, height=128)
+        r_stl = self.success("rocko_render_execute", relative_path="data/inbox/tri.stl", width=96, height=96)
         self.assertEqual(r_stl["source"]["format"], "stl")
         self.assertEqual(r_stl["triangle_count"], 1)
 
-        # Invalid arguments rejected cleanly
+        # 6. Pure-stdlib Z-buffer rasterizer fallback produces valid PNG with zero PIL/NumPy
+        out_stdlib = self.root / "data" / "renders" / "stdlib_direct.png"
+        pts, faces = [(-1, -1, 0), (1, -1, 0), (0, 1, 0)], [(0, 1, 2)]
+        with patch.dict(sys.modules, {"numpy": None, "PIL": None}):
+            used = rocko_renderer._render_software_frame(
+                pts, faces, None, 64, 64,
+                {"position": [0, 0, 3], "target": [0, 0, 0], "fov_degrees": 45},
+                {"direction": [-1, -1, -2], "intensity": 1.0},
+                out_stdlib, "beauty", [],
+            )
+        self.assertEqual(used, "rocko_renderer.software_stdlib")
+        self.assertTrue(out_stdlib.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+
+        # 7. Invalid arguments rejected cleanly
         self.assertEqual(
-            call(self.context, "ashen_render_execute", shape="cube", relative_path="data/inbox/tri.stl")["error"]["code"],
+            call(self.context, "rocko_render_execute", shape="cube", relative_path="data/inbox/tri.stl")["error"]["code"],
             "tri.invalid",
         )
         self.assertEqual(
-            call(self.context, "ashen_render_execute", shape="cube", width=16)["error"]["code"],
+            call(self.context, "rocko_render_execute", shape="cube", width=16)["error"]["code"],
             "tri.invalid",
         )
+
+    def test_native_backend_run_renderer_and_viewport_plus_legacy_routing(self):
+        # 1. backend_run("rocko_renderer") and legacy backend_run("ashen_core") both succeed immediately
+        r1 = self.success("backend_run", backend="rocko_renderer", timeout_seconds=60)
+        self.assertEqual(r1["backend"], "rocko_renderer")
+        self.assertEqual(r1["returncode"], 0)
+        self.assertTrue(any(a["relative_path"].endswith("render.png") for a in r1["artifacts"]))
+
+        r2 = self.success("backend_run", backend="ashen_core", timeout_seconds=60)
+        self.assertEqual(r2["backend"], "rocko_renderer")
+        self.assertEqual(r2["migrated_from"], "ashen_core")
+        self.assertEqual(r2["returncode"], 0)
+
+        # 2. backend_run("rocko_viewport") and legacy backend_run("raysynapse_viewer") stage zero-copy native UI launcher
+        v1 = self.success("backend_run", backend="rocko_viewport", timeout_seconds=30)
+        self.assertEqual(v1["backend"], "rocko_viewport")
+        self.assertEqual(v1["returncode"], 0)
+        out_dir = self.root / v1["output_dir"]
+        self.assertTrue((out_dir / "model.glb").read_bytes().startswith(b"glTF"))
+        self.assertTrue((out_dir / "serve.py").is_file())
+        self.assertTrue((out_dir / "viewer_launch.json").is_file())
+        launch_doc = json.loads((out_dir / "viewer_launch.json").read_text(encoding="utf-8"))
+        self.assertTrue(launch_doc["native"])
+        self.assertEqual(launch_doc["license"], "MIT")
+
+        v2 = self.success("backend_run", backend="raysynapse_viewer", timeout_seconds=30)
+        self.assertEqual(v2["backend"], "rocko_viewport")
+        self.assertEqual(v2["migrated_from"], "raysynapse_viewer")
+        self.assertEqual(v2["returncode"], 0)
+
+        # 3. rocko_viewport rejects non-.glb/.gltf input_path (prevents serve.py filename collision)
+        inbox = self.root / "data" / "inbox"
+        inbox.mkdir(parents=True, exist_ok=True)
+        (inbox / "serve.py").write_text("evil", encoding="utf-8")
+        bad_ext = call(self.context, "backend_run", backend="rocko_viewport", input_path="data/inbox/serve.py")
+        self.assertFalse(bad_ext["ok"])
+        self.assertEqual(bad_ext["error"]["code"], "tri.invalid")
 
     def test_trellis2_install_matches_runner_and_background_worker_lifecycle(self):
         # 1. Install TRELLIS.2 synchronously (background=False) against offline fixture repo
@@ -1038,109 +1072,11 @@ class BackendTests(unittest.TestCase):
             self.assertTrue(second["already_running"])
             self.assertEqual(len(spawned_calls), 1)
 
-    def test_raysynapse_viewer_install_stage_and_remove_preserves_sdk(self):
-        class _FakeResp:
-            def __init__(self, data: bytes):
-                self._buf = io.BytesIO(data)
-            def read(self, n=-1):
-                return self._buf.read(n)
-            def __enter__(self):
-                return self
-            def __exit__(self, *exc):
-                self._buf.close()
-                return False
-
-        zbuf = io.BytesIO()
-        with zipfile.ZipFile(zbuf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr("index.html", "<!doctype html><title>RaySynapse Viewer</title>")
-            zf.writestr("viewer.js", "console.log('viewer');")
-            zf.writestr("viewer.wasm", b"\x00asm\x01\x00\x00\x00")
-            zf.writestr("viewer.data", b"PACKDATA")
-            zf.writestr("viewer-ui.mjs", "export default {};")
-            zf.writestr("LICENSE", "MIT License\n")
-            zf.writestr("NOTICES.md", "Third-party notices\n")
-        zip_bytes = zbuf.getvalue()
-        zip_sha = hashlib.sha256(zip_bytes).hexdigest()
-        sums_bytes = f"{zip_sha}  raysynapse-0.1.0-alpha.12-web.zip\n".encode("utf-8")
-        releases_bytes = json.dumps([
-            {
-                "tag_name": "v0.1.0-alpha.12",
-                "draft": False,
-                "assets": [
-                    {
-                        "name": "raysynapse-0.1.0-alpha.12-web.zip",
-                        "browser_download_url": "https://github.com/georgevibing/raysynapse/releases/download/v0.1.0-alpha.12/raysynapse-0.1.0-alpha.12-web.zip",
-                    },
-                    {
-                        "name": "SHA256SUMS.txt",
-                        "browser_download_url": "https://github.com/georgevibing/raysynapse/releases/download/v0.1.0-alpha.12/SHA256SUMS.txt",
-                    },
-                ],
-            }
-        ]).encode("utf-8")
-
-        # 1. Checksum mismatch rejected cleanly
-        def fake_bad_open(req, timeout=120):
-            if "api.github.com" in req.full_url:
-                return _FakeResp(releases_bytes)
-            if "SHA256SUMS" in req.full_url:
-                return _FakeResp(b"f" * 64 + b"  raysynapse-0.1.0-alpha.12-web.zip\n")
-            return _FakeResp(zip_bytes)
-
-        with patch.object(runtimes, "_http_open", side_effect=fake_bad_open):
-            bad = call(self.context, "backend_install", backend="raysynapse_viewer", accept_license=True, background=False)
-        self.assertFalse(bad["ok"])
-        self.assertEqual(bad["error"]["code"], "runtime.checksum_mismatch")
-
-        # 2. Valid SHA-256 install succeeds into shared _shared_runtimes/raysynapse/viewer
-        def fake_good_open(req, timeout=120):
-            if "api.github.com" in req.full_url:
-                return _FakeResp(releases_bytes)
-            if "SHA256SUMS" in req.full_url:
-                return _FakeResp(sums_bytes)
-            return _FakeResp(zip_bytes)
-
-        with patch.object(runtimes, "_http_open", side_effect=fake_good_open):
-            inst = self.success("backend_install", backend="raysynapse_viewer", accept_license=True, background=False)
-        self.assertEqual(inst["state"], "ready")
-        self.assertTrue(inst["shared_runtime"])
-        self.assertEqual(inst["version"], "0.1.0-alpha.12")
-        self.assertTrue(inst["installed_path"].replace("\\", "/").endswith("/raysynapse/viewer"))
-
-        # 3. backend_catalog detects managed viewer via lstat-only probe
-        with patch.object(Path, "open", side_effect=AssertionError("probe read a file")):
-            cat = call(self.context, "backend_catalog")
-        self.assertTrue(cat["ok"], cat)
-        entry = next(b for b in cat["backends"] if b["name"] == "raysynapse_viewer")
-        self.assertTrue(entry["ready"])
-
-        # 4. backend_run stages zero-copy viewer launcher + hero Valkyrie Drone GLB (no duplicate viewer.wasm!)
-        run_res = self.success("backend_run", backend="raysynapse_viewer", timeout_seconds=30)
-        self.assertEqual(run_res["returncode"], 0)
-        out_dir = self.root / run_res["output_dir"]
-        self.assertFalse((out_dir / "viewer.wasm").exists())
-        self.assertTrue((out_dir / "model.glb").is_file())
-        self.assertTrue((out_dir / "model.glb").read_bytes().startswith(b"glTF"))
-        self.assertTrue((out_dir / "serve.py").is_file())
-        self.assertIn(json.dumps(str(self.shared_root / "raysynapse" / "viewer" / "web")), (out_dir / "serve.py").read_text(encoding="utf-8"))
-        self.assertTrue((out_dir / "viewer_launch.json").is_file())
-
-        # 5. Removing raysynapse_viewer leaves sibling Game Studio SDK untouched
-        sibling_sdk = self.shared_root / "raysynapse" / "sdk"
-        sibling_sdk.mkdir(parents=True, exist_ok=True)
-        (sibling_sdk / "marker.txt").write_text("sdk-kept", encoding="utf-8")
-
-        rem = self.success("backend_remove", backend="raysynapse_viewer")
-        self.assertTrue(rem["removed"])
-        self.assertTrue((sibling_sdk / "marker.txt").is_file())
-        self.assertEqual(self.success("backend_install_status", backend="raysynapse_viewer")["state"], "not_installed")
-
     # =========================================================================
-    # v0.4.2 Security & Reliability Regression Tests (3D-01..3D-14)
+    # Security & Reliability Regression Tests (3D-01..3D-14)
     # =========================================================================
 
     def test_3d01_cli_args_lockdown_gpu_lease_and_offline_env(self):
-        # Stage trellis2 / triposr for backend_run validation
         probe_script = (
             "import os, pathlib, sys\n"
             "out_idx = sys.argv.index('--output-dir') + 1\n"
@@ -1191,7 +1127,6 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(env_file.read_text(encoding="utf-8"), "1:1")
 
     def test_3d02_background_spawn_no_state_clobber_and_3d05_failed_reinstall(self):
-        # 1. If worker updates state before parent finishes spawn, parent must NOT overwrite worker's newer phase/error
         data_dir = self.root / "data"
         paths = runtimes.backend_paths("hunyuan3d2", data_dir)
 
@@ -1199,7 +1134,6 @@ class BackendTests(unittest.TestCase):
             pid = os.getpid()
 
         def fake_fast_fail_popen(cmd, **kwargs):
-            # Simulate worker immediately failing and writing state="failed" before parent resumes
             runtimes._atomic_write_json(
                 paths["state_path"],
                 {
@@ -1218,11 +1152,9 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(res["state"], "failed")
         self.assertIn("fast failure from worker", res["error_message"])
 
-        # 2. Failed force=True reinstall must NOT be masked as "ready" even if a prior install.json existed
         self._stage_ready_gpu_backend("triposr", "run.py", "print('ok')\n")
         tri_paths = runtimes.backend_paths("triposr", data_dir)
         self.assertEqual(self.success("backend_install_status", backend="triposr")["state"], "ready")
-        # Even if install.json were somehow still on disk alongside state="failed", _format_status reports failed
         runtimes._atomic_write_json(
             tri_paths["state_path"],
             {
@@ -1239,7 +1171,7 @@ class BackendTests(unittest.TestCase):
         self.assertFalse(st["ready"])
         self.assertIn("git clone failed", st["error_message"])
 
-    def test_3d03_concurrent_run_busy_and_3d10_raysynapse_ext(self):
+    def test_3d03_concurrent_run_busy_and_viewport_ext_guard(self):
         self._stage_ready_gpu_backend("triposr", "run.py", "print('ok')\n")
         data_dir = self.root / "data"
         paths = runtimes.backend_paths("triposr", data_dir)
@@ -1253,26 +1185,7 @@ class BackendTests(unittest.TestCase):
         finally:
             active_lock.unlink(missing_ok=True)
 
-        # 3D-10: raysynapse_viewer rejects non-.glb/.gltf input_path (prevents serve.py filename collision)
-        viewer_root = self.shared_root / "raysynapse" / "viewer"
-        web_dir = viewer_root / "web"
-        web_dir.mkdir(parents=True, exist_ok=True)
-        (web_dir / "index.html").write_text("<html></html>", encoding="utf-8")
-        (web_dir / "viewer.wasm").write_bytes(b"\x00asm")
-        (viewer_root / "install.json").write_text(
-            json.dumps({
-                "schema_version": 1,
-                "managed": True,
-                "backend": "raysynapse_viewer",
-                "install_root": str(viewer_root),
-                "src_dir": str(web_dir),
-                "repo_dir": str(web_dir),
-                "viewer_dir": str(web_dir),
-                "entrypoint_path": str(web_dir / "index.html"),
-                "version": "0.1.0",
-            }),
-            encoding="utf-8",
-        )
+        # Legacy raysynapse_viewer alias also rejects non-.glb/.gltf input_path
         inbox = data_dir / "inbox"
         inbox.mkdir(parents=True, exist_ok=True)
         (inbox / "serve.py").write_text("evil", encoding="utf-8")

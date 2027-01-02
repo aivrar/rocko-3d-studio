@@ -1,15 +1,16 @@
-"""Portable shared & app-local 3D backend runtime manager for Rocko 3D Studio.
+"""Native MIT 3D engine & optional GPU backend runtime manager for Rocko 3D Studio.
 
-Manages 1-click installation, live status tracking, safe removal, and bounded
-isolated execution for 8 opt-in 3D backends:
-  - ashen_core         (shared portable runtime across 3D Studio & Motion Studio)
-  - raysynapse_viewer  (shared portable WebGPU model viewer)
-  - trellis2           (installs into data/runtime/{src,venv,cache} for runner.py)
-  - triposr            (data/runtime/triposr/{repo,venv})
-  - unirig             (data/runtime/unirig/{repo,venv})
-  - hunyuan3d2         (data/runtime/hunyuan3d2/{repo,venv}, Tencent regional opt-in)
-  - hy_motion          (data/runtime/hy_motion/{repo,venv}, Tencent regional opt-in)
-  - nerfstudio         (data/runtime/nerfstudio/{repo,venv})
+Manages built-in 100% Native MIT engines plus 1-click installation, live status
+tracking, safe removal, and bounded isolated execution for 6 optional GPU 3D AI
+pipelines:
+  - rocko_renderer  (Built-in MIT offscreen PBR/ModernGL + Z-buffered software renderer)
+  - rocko_viewport  (Built-in MIT offline WebGL2 Cook-Torrance GGX PBR + Studio IBL viewport)
+  - trellis2        (data/runtime/{src,venv,cache} for runner.py)
+  - triposr         (data/runtime/triposr/{repo,venv})
+  - unirig          (data/runtime/unirig/{repo,venv})
+  - hunyuan3d2      (data/runtime/hunyuan3d2/{repo,venv}, Tencent regional opt-in)
+  - hy_motion       (data/runtime/hy_motion/{repo,venv}, Tencent regional opt-in)
+  - nerfstudio      (data/runtime/nerfstudio/{repo,venv})
 
 All caches, pip downloads, and temporary files stay strictly inside the
 portable runtime `.tmp` directory (never C: or `/mnt/c`).
@@ -17,10 +18,8 @@ portable runtime `.tmp` directory (never C: or `/mnt/c`).
 
 from __future__ import annotations
 
-from contextlib import contextmanager
-import fnmatch
+from contextlib import closing, contextmanager
 import hashlib
-import hmac
 import json
 import os
 import re
@@ -32,12 +31,7 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
 import uuid
-import zipfile
-from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +40,7 @@ import showcase_mesh
 import store
 from store import Fail
 
+APP_VERSION = "0.5.0"
 RECEIPT_FILENAME = "install.json"
 STATE_FILENAME = "install_state.json"
 LOG_FILENAME = "install.log"
@@ -53,11 +48,17 @@ RUN_LOCK_FILENAME = "run_active.json"
 RECEIPT_SCHEMA_VERSION = 1
 
 MAX_LOG_TAIL_CHARS = 4000
+MAX_LOG_TAIL_SINGLE_BYTES = 3500
+MAX_LOG_TAIL_ALL_BYTES = 1400
+MAX_ERROR_MSG_BYTES = 400
 MAX_RUN_STDOUT_CHARS = 4000
-DEFAULT_ASHEN_TIMEOUT = 300
+DEFAULT_NATIVE_TIMEOUT = 300
 DEFAULT_GPU_INSTALL_TIMEOUT = 1800
 DEFAULT_RUN_TIMEOUT = 300
 MAX_TIMEOUT = 3600
+STALE_TMP_MAX_AGE_SECONDS = 86400
+
+VIEWER_USER_AGENT = f"Rocko3DStudio/{APP_VERSION}"
 
 TENCENT_REGIONAL_NOTICE = (
     "Tencent Hunyuan Community License: Regional opt-in required. "
@@ -65,71 +66,57 @@ TENCENT_REGIONAL_NOTICE = (
     "Confirm regional eligibility and review the upstream LICENSE before installing or running."
 )
 
-ASHEN_LICENSE_TEXT = (
-    "Ashen Engine (nkieswetter/ashen-engine, Copyright 2026 Nick): "
-    "Apache License 2.0 for engine code; CC-BY-4.0 for upstream sample art. "
-    "Upstream NOTICE (Ashen Core/NOTICE), LICENSE.txt, and CC-BY-4.0.txt are preserved."
-)
-
-RAYSYNAPSE_RELEASES_API = "https://api.github.com/repos/georgevibing/raysynapse/releases?per_page=10"
-RAYSYNAPSE_LICENSE_TEXT = (
-    "MIT License (georgevibing/raysynapse). Downloads the ~2.4 MB prebuilt static WebGPU Model Viewer "
-    "(raysynapse-*-web.zip, SHA-256 verified against upstream SHA256SUMS.txt) into shared _shared_runtimes/raysynapse/viewer/ "
-    "with upstream LICENSE, NOTICES.md, and third-party licenses/ preserved."
-)
-ALLOWED_DOWNLOAD_HOSTS = frozenset(
-    {
-        "api.github.com",
-        "github.com",
-        "objects.githubusercontent.com",
-        "release-assets.githubusercontent.com",
-        "github-releases.githubusercontent.com",
-        "codeload.github.com",
-    }
-)
-MAX_VIEWER_DOWNLOAD_BYTES = 256 * 1024 * 1024
-MAX_VIEWER_EXTRACTED_BYTES = 512 * 1024 * 1024
-MAX_VIEWER_EXTRACTED_FILES = 10_000
-MAX_METADATA_BYTES = 4 * 1024 * 1024
-VIEWER_USER_AGENT = "Rocko3DStudio/0.4.5"
+LEGACY_BACKEND_ALIASES: dict[str, str] = {
+    "ashen_core": "rocko_renderer",
+    "raysynapse_viewer": "rocko_viewport",
+    "raysynapse": "rocko_viewport",
+}
 
 INSTALLABLE_BACKENDS: dict[str, dict[str, Any]] = {
-    "ashen_core": {
-        "display_name": "Ashen Engine",
-        "repo": "nkieswetter/ashen-engine",
-        "upstream_url": "https://github.com/nkieswetter/ashen-engine",
-        "git_url": "https://github.com/nkieswetter/ashen-engine.git",
-        "license": "Apache-2.0 (+ CC-BY-4.0 sample art)",
-        "license_id": "Apache-2.0",
-        "sample_art_license": "CC-BY-4.0",
-        "license_url": "https://github.com/nkieswetter/ashen-engine/blob/main/LICENSE.txt",
-        "license_text": ASHEN_LICENSE_TEXT,
-        "regional_notice": "",
-        "copyright": "Copyright 2026 Nick",
-        "attribution": "Copyright 2026 Nick (nkieswetter/ashen-engine, Apache-2.0; sample art CC-BY-4.0)",
-        "role": "Lightweight Python 3.14 ModernGL offscreen 3D renderer with trimesh mesh bridge",
-        "shared": True,
-        "shared_apps": ["rocko-3d-studio", "rocko-motion-studio"],
-        "gpu": False,
-        "default_background": False,
-        "default_timeout": DEFAULT_ASHEN_TIMEOUT,
-        "pip_packages": ("moderngl", "glcontext", "pillow", "numpy", "trimesh"),
-    },
-    "raysynapse_viewer": {
-        "display_name": "RaySynapse WebGPU Viewer",
-        "repo": "georgevibing/raysynapse",
-        "upstream_url": "https://github.com/georgevibing/raysynapse",
-        "git_url": "https://github.com/georgevibing/raysynapse.git",
+    "rocko_renderer": {
+        "display_name": "Rocko Native 3D Renderer",
+        "repo": "rocko-3d-studio/native",
+        "upstream_url": "https://github.com/aivrar/rocko-3d-studio",
+        "git_url": "",
         "license": "MIT",
         "license_id": "MIT",
-        "license_url": "https://github.com/georgevibing/raysynapse/blob/main/LICENSE",
-        "license_text": RAYSYNAPSE_LICENSE_TEXT,
+        "license_url": "https://github.com/aivrar/rocko-3d-studio/blob/main/LICENSE",
+        "license_text": (
+            "MIT License (Built-in Native Rocko 3D Studio Engine). "
+            "Offscreen PBR/ModernGL (when available) + deterministic perspective Z-buffered "
+            "software rasterizer supporting beauty, clay, wireframe, normal, depth, and turntable "
+            "renders with zero external downloads."
+        ),
         "regional_notice": "",
-        "attribution": "georgevibing/raysynapse (MIT; third-party notices preserved in NOTICES.md and licenses/)",
-        "role": "Prebuilt ~2.4 MB WebGPU GLB/glTF Model Viewer with 4 quality presets & studio lighting",
-        "kind": "webgpu_viewer",
-        "shared": True,
-        "shared_apps": ["rocko-3d-studio", "rocko-game-studio"],
+        "attribution": "Rocko 3D Studio (MIT — built-in native engine)",
+        "role": "Native MIT offscreen PBR/ModernGL + Z-buffered software 3D renderer (beauty, clay, wireframe, normal, depth, turntable)",
+        "native": True,
+        "shared": False,
+        "shared_apps": ["rocko-3d-studio"],
+        "gpu": False,
+        "default_background": False,
+        "default_timeout": DEFAULT_NATIVE_TIMEOUT,
+        "pip_packages": (),
+    },
+    "rocko_viewport": {
+        "display_name": "Rocko Native 3D Viewport",
+        "repo": "rocko-3d-studio/native",
+        "upstream_url": "https://github.com/aivrar/rocko-3d-studio",
+        "git_url": "",
+        "license": "MIT",
+        "license_id": "MIT",
+        "license_url": "https://github.com/aivrar/rocko-3d-studio/blob/main/LICENSE",
+        "license_text": (
+            "MIT License (Built-in Native Rocko 3D Studio Engine). "
+            "Offline WebGL2 Cook-Torrance GGX PBR + Studio Softbox IBL + Turntable Floor Grid + "
+            "Canvas2D fallback backed directly by ui/viewport3d.js with zero external downloads."
+        ),
+        "regional_notice": "",
+        "attribution": "Rocko 3D Studio (MIT — built-in native engine)",
+        "role": "Native MIT offline WebGL2 Cook-Torrance GGX PBR + Studio IBL 3D viewport with Canvas2D fallback",
+        "native": True,
+        "shared": False,
+        "shared_apps": ["rocko-3d-studio"],
         "gpu": False,
         "default_background": False,
         "default_timeout": 180,
@@ -151,6 +138,7 @@ INSTALLABLE_BACKENDS: dict[str, dict[str, Any]] = {
         "regional_notice": "",
         "attribution": "Microsoft Research (microsoft/TRELLIS.2, MIT)",
         "role": "Image to textured PBR GLB (4B O-Voxel GPU pipeline)",
+        "native": False,
         "shared": False,
         "shared_apps": ["rocko-3d-studio"],
         "gpu": True,
@@ -173,6 +161,7 @@ INSTALLABLE_BACKENDS: dict[str, dict[str, Any]] = {
         "regional_notice": "",
         "attribution": "VAST-AI-Research/TripoSR (MIT)",
         "role": "Low-VRAM single-image 3D reconstruction",
+        "native": False,
         "shared": False,
         "shared_apps": ["rocko-3d-studio"],
         "gpu": True,
@@ -195,6 +184,7 @@ INSTALLABLE_BACKENDS: dict[str, dict[str, Any]] = {
         "regional_notice": "",
         "attribution": "VAST-AI-Research/UniRig (MIT)",
         "role": "Automatic skeleton and skinning weight generation",
+        "native": False,
         "shared": False,
         "shared_apps": ["rocko-3d-studio"],
         "gpu": True,
@@ -218,6 +208,7 @@ INSTALLABLE_BACKENDS: dict[str, dict[str, Any]] = {
         "regional_notice": TENCENT_REGIONAL_NOTICE,
         "attribution": "Tencent-Hunyuan/Hunyuan3D-2 (Tencent Community License; excludes EU/UK/KR)",
         "role": "High-resolution image/text-to-3D GPU backend",
+        "native": False,
         "shared": False,
         "shared_apps": ["rocko-3d-studio"],
         "gpu": True,
@@ -241,6 +232,7 @@ INSTALLABLE_BACKENDS: dict[str, dict[str, Any]] = {
         "regional_notice": TENCENT_REGIONAL_NOTICE,
         "attribution": "Tencent-Hunyuan/HY-Motion-1.0 (Tencent Community License; excludes EU/UK/KR)",
         "role": "Text-to-3D character motion & animation GPU backend",
+        "native": False,
         "shared": False,
         "shared_apps": ["rocko-3d-studio"],
         "gpu": True,
@@ -263,6 +255,7 @@ INSTALLABLE_BACKENDS: dict[str, dict[str, Any]] = {
         "regional_notice": "",
         "attribution": "nerfstudio-project/nerfstudio (Apache-2.0)",
         "role": "Local NeRF & Gaussian Splatting training studio",
+        "native": False,
         "shared": False,
         "shared_apps": ["rocko-3d-studio"],
         "gpu": True,
@@ -273,8 +266,8 @@ INSTALLABLE_BACKENDS: dict[str, dict[str, Any]] = {
 }
 
 BACKEND_ORDER = (
-    "ashen_core",
-    "raysynapse_viewer",
+    "rocko_renderer",
+    "rocko_viewport",
     "trellis2",
     "triposr",
     "unirig",
@@ -338,7 +331,6 @@ def validate_safe_path(path: str | os.PathLike[str], *, require_absolute: bool =
         raise Fail("tri.invalid", "Path contains disallowed control characters")
     if _is_c_drive_string(raw):
         raise Fail("tri.unsafe_path", "C: drive paths (/mnt/c, C:\\) are prohibited")
-    # Reject '..' traversal in any segment regardless of separator
     segments = re.split(r"[/\\]+", raw)
     if any(seg == ".." for seg in segments):
         raise Fail("tri.unsafe_path", "Path traversal ('..') is prohibited")
@@ -373,63 +365,84 @@ def resolve_shared_runtimes_dir(data_dir: Path) -> Path:
     return validate_safe_path(derived)
 
 
-def get_backend_meta(backend: Any) -> dict[str, Any]:
-    if not isinstance(backend, str) or backend not in INSTALLABLE_BACKENDS:
+def resolve_backend_name(backend: Any) -> tuple[str, str | None]:
+    """Resolve canonical backend name and return (canonical, migrated_from_or_none)."""
+    if not isinstance(backend, str):
         raise Fail(
             "tri.invalid",
             f"Unsupported backend {backend!r}. Expected one of: {', '.join(BACKEND_ORDER)}",
         )
-    return INSTALLABLE_BACKENDS[backend]
+    if backend in LEGACY_BACKEND_ALIASES:
+        return LEGACY_BACKEND_ALIASES[backend], backend
+    if backend in INSTALLABLE_BACKENDS:
+        return backend, None
+    raise Fail(
+        "tri.invalid",
+        f"Unsupported backend {backend!r}. Expected one of: {', '.join(BACKEND_ORDER)}",
+    )
+
+
+def get_backend_meta(backend: Any) -> dict[str, Any]:
+    canonical, _ = resolve_backend_name(backend)
+    return INSTALLABLE_BACKENDS[canonical]
 
 
 def backend_paths(backend: str, data_dir: Path) -> dict[str, Path]:
     """Return canonical validated paths for a backend without creating directories."""
-    meta = get_backend_meta(backend)
+    canonical, _ = resolve_backend_name(backend)
     safe_data = validate_safe_path(data_dir)
-    if backend == "raysynapse_viewer":
-        shared_root = resolve_shared_runtimes_dir(safe_data)
-        base_root = validate_safe_path(shared_root / "raysynapse")
-        install_root = validate_safe_path(base_root / "viewer")
-        tmp_dir = validate_safe_path(shared_root / ".tmp" / "raysynapse_viewer")
-        src_dir = validate_safe_path(install_root / "web")
-        venv_dir = src_dir
-        state_dir = install_root
-        cache_dir = tmp_dir
+    app_root = Path(__file__).resolve().parents[1]
+
+    if canonical == "rocko_renderer":
+        rt = validate_safe_path(safe_data / "runtime")
+        src_script = Path(__file__).resolve().with_name("rocko_renderer.py")
+        tmp_dir = validate_safe_path(rt / ".tmp" / "rocko_renderer")
         return {
-            "base_root": base_root,
-            "install_root": install_root,
-            "state_dir": state_dir,
-            "repo_dir": src_dir,
-            "venv_dir": venv_dir,
-            "venv_python": src_dir / "index.html",
+            "base_root": app_root / "src",
+            "install_root": src_script.parent,
+            "state_dir": rt / "rocko_renderer",
+            "repo_dir": src_script.parent,
+            "venv_dir": src_script.parent,
+            "venv_python": src_script,
             "tmp_dir": tmp_dir,
-            "cache_dir": cache_dir,
-            "receipt_path": state_dir / RECEIPT_FILENAME,
-            "state_path": state_dir / STATE_FILENAME,
-            "log_path": state_dir / LOG_FILENAME,
-            "run_lock_path": state_dir / RUN_LOCK_FILENAME,
+            "cache_dir": tmp_dir,
+            "receipt_path": rt / "rocko_renderer" / RECEIPT_FILENAME,
+            "state_path": rt / "rocko_renderer" / STATE_FILENAME,
+            "log_path": rt / "rocko_renderer" / LOG_FILENAME,
+            "run_lock_path": rt / "rocko_renderer" / RUN_LOCK_FILENAME,
         }
-    if meta["shared"]:
-        base_root = resolve_shared_runtimes_dir(safe_data)
-        install_root = validate_safe_path(base_root / backend)
-        tmp_dir = validate_safe_path(base_root / ".tmp" / backend)
-        src_dir = validate_safe_path(install_root / "src")
-        venv_dir = validate_safe_path(install_root / "venv")
-        state_dir = install_root
-        cache_dir = tmp_dir
-    elif backend == "trellis2":
+
+    if canonical == "rocko_viewport":
+        rt = validate_safe_path(safe_data / "runtime")
+        ui_dir = app_root / "ui"
+        tmp_dir = validate_safe_path(rt / ".tmp" / "rocko_viewport")
+        return {
+            "base_root": app_root,
+            "install_root": ui_dir,
+            "state_dir": rt / "rocko_viewport",
+            "repo_dir": ui_dir,
+            "venv_dir": ui_dir,
+            "venv_python": ui_dir / "viewport3d.js",
+            "tmp_dir": tmp_dir,
+            "cache_dir": tmp_dir,
+            "receipt_path": rt / "rocko_viewport" / RECEIPT_FILENAME,
+            "state_path": rt / "rocko_viewport" / STATE_FILENAME,
+            "log_path": rt / "rocko_viewport" / LOG_FILENAME,
+            "run_lock_path": rt / "rocko_viewport" / RUN_LOCK_FILENAME,
+        }
+
+    if canonical == "trellis2":
         rt = validate_safe_path(safe_data / "runtime")
         install_root = validate_safe_path(rt / "trellis2")
         tmp_dir = validate_safe_path(rt / ".tmp" / "trellis2")
-        # Exact paths expected by src/runner.py so generate_3d works immediately!
         src_dir = validate_safe_path(rt / "src")
         venv_dir = validate_safe_path(rt / "venv")
         state_dir = install_root
         cache_dir = validate_safe_path(rt / "cache")
     else:
         rt = validate_safe_path(safe_data / "runtime")
-        install_root = validate_safe_path(rt / backend)
-        tmp_dir = validate_safe_path(rt / ".tmp" / backend)
+        install_root = validate_safe_path(rt / canonical)
+        tmp_dir = validate_safe_path(rt / ".tmp" / canonical)
         src_dir = validate_safe_path(install_root / "repo")
         venv_dir = validate_safe_path(install_root / "venv")
         state_dir = install_root
@@ -487,21 +500,26 @@ def _read_json_if_valid(path: Path) -> dict[str, Any] | None:
 
 
 def _is_pid_alive(pid: Any) -> bool:
+    """Windows-safe process liveness check. Never calls os.kill(pid, 0) on os.name == 'nt'."""
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return False
     if os.name == "nt":
         try:
             import ctypes
-            handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
-            if handle:
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            handle = kernel32.OpenProcess(0x1000, False, int(pid))
+            if not handle:
+                return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED -> alive
+            try:
                 exit_code = ctypes.c_ulong()
-                ok = ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
-                ctypes.windll.kernel32.CloseHandle(handle)
+                ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
                 return bool(ok and exit_code.value == 259)  # STILL_ACTIVE
-            return False
+            finally:
+                kernel32.CloseHandle(handle)
         except Exception:
             return False
-    # Check Linux /proc/<pid>/stat first to avoid mistaking zombie processes for live ones
+    # POSIX only: check /proc/<pid>/stat for Linux zombie state before os.kill(pid, 0)
     proc_stat = Path(f"/proc/{pid}/stat")
     if proc_stat.is_file():
         try:
@@ -524,7 +542,66 @@ def _is_pid_alive(pid: Any) -> bool:
         return False
 
 
-def _read_log_tail(log_path: Path, max_lines: int = 40, max_chars: int = MAX_LOG_TAIL_CHARS) -> str:
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_ANSI_SINGLE_RE = re.compile(r"\x1b[@-Z\\-_]")
+_DISALLOWED_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+
+
+def _sanitize_log_text(text: str) -> str:
+    """Strip ANSI escape sequences and non-printable control chars (preserving \\n and \\t)."""
+    if not text:
+        return ""
+    cleaned = _ANSI_OSC_RE.sub("", text)
+    cleaned = _ANSI_CSI_RE.sub("", cleaned)
+    cleaned = _ANSI_SINGLE_RE.sub("", cleaned)
+    cleaned = cleaned.replace("\r\n", "\n").replace("\r", "\n")
+    return _DISALLOWED_CTRL_RE.sub("", cleaned)
+
+
+def _json_str_bytes(s: str) -> int:
+    a_len = len(json.dumps(s, ensure_ascii=True).encode("utf-8"))
+    u_len = len(json.dumps(s, ensure_ascii=False).encode("utf-8"))
+    return max(a_len, u_len)
+
+
+def _truncate_tail_bytes(text: str, max_bytes: int) -> str:
+    if max_bytes <= 0 or not text:
+        return ""
+    if _json_str_bytes(text) <= max_bytes:
+        return text
+    prefix = "...[truncated]\n"
+    if _json_str_bytes(prefix) >= max_bytes:
+        return ""
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        cand = prefix + text[-mid:] if mid > 0 else prefix
+        if _json_str_bytes(cand) <= max_bytes:
+            lo = mid
+        else:
+            hi = mid - 1
+    return prefix + text[-lo:] if lo > 0 else prefix
+
+
+def _truncate_head_bytes(text: str, max_bytes: int) -> str:
+    if max_bytes <= 0 or not text:
+        return ""
+    if _json_str_bytes(text) <= max_bytes:
+        return text
+    suffix = "..."
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        cand = text[:mid] + suffix
+        if _json_str_bytes(cand) <= max_bytes:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo] + suffix if lo > 0 else ""
+
+
+def _read_log_tail(log_path: Path, max_lines: int = 40, max_bytes: int = MAX_LOG_TAIL_SINGLE_BYTES) -> str:
     try:
         safe_p = validate_safe_path(log_path)
     except Fail:
@@ -539,11 +616,10 @@ def _read_log_tail(log_path: Path, max_lines: int = 40, max_chars: int = MAX_LOG
             raw = fh.read().decode("utf-8", errors="replace")
     except OSError:
         return ""
-    lines = raw.splitlines()
+    cleaned = _sanitize_log_text(raw)
+    lines = cleaned.splitlines()
     tail = "\n".join(lines[-max(1, max_lines) :])
-    if len(tail) > max_chars:
-        tail = "...[truncated]\n" + tail[-(max_chars - 15) :]
-    return tail
+    return _truncate_tail_bytes(tail, max_bytes)
 
 
 def _verify_venv_python(py_path: Path, expected_venv: Path) -> bool:
@@ -564,69 +640,64 @@ def _verify_venv_python(py_path: Path, expected_venv: Path) -> bool:
 
 
 def read_verified_receipt(backend: str, data_dir: Path) -> tuple[dict[str, Any] | None, Path | None]:
-    """Read and validate install.json for a backend (supports cross-app Motion Studio receipts for ashen_core)."""
-    meta = get_backend_meta(backend)
-    paths = backend_paths(backend, data_dir)
-    candidates: list[Path] = [paths["install_root"]]
-    if meta["shared"]:
-        # Also allow an app-local install fallback if present
-        local_root = validate_safe_path(validate_safe_path(data_dir) / "runtime" / backend)
-        if local_root != paths["install_root"]:
-            candidates.append(local_root)
+    """Read and validate install.json for a GPU backend, or return synthetic native receipt."""
+    canonical, _ = resolve_backend_name(backend)
+    meta = INSTALLABLE_BACKENDS[canonical]
+    paths = backend_paths(canonical, data_dir)
 
-    for root in candidates:
-        receipt_path = root / RECEIPT_FILENAME
-        data = _read_json_if_valid(receipt_path)
-        if not data:
-            continue
-        if data.get("managed") is not True or data.get("backend") != backend:
-            continue
-        recorded_root = data.get("install_root")
-        if not isinstance(recorded_root, str):
-            continue
-        try:
-            if validate_safe_path(recorded_root) != root:
-                continue
-        except Fail:
-            continue
-        if backend == "raysynapse_viewer":
-            web_dir = root / "web"
-            idx_file = web_dir / "index.html"
-            wasm_file = web_dir / "viewer.wasm"
-            try:
-                validate_safe_path(web_dir)
-                if (
-                    not _is_symlink_or_junction(idx_file)
-                    and not _is_symlink_or_junction(wasm_file)
-                    and idx_file.is_file()
-                    and wasm_file.is_file()
-                    and wasm_file.stat().st_size > 0
-                ):
-                    return data, root
-            except (Fail, OSError):
-                continue
-            continue
-        venv_py_raw = data.get("venv_python") or data.get("entrypoint_path")
-        venv_dir_raw = data.get("venv_dir")
-        if not isinstance(venv_py_raw, str):
-            continue
-        py_path = Path(venv_py_raw)
-        if isinstance(venv_dir_raw, str):
-            venv_dir = Path(venv_dir_raw)
-        else:
-            venv_dir = paths["venv_dir"] if root == paths["install_root"] else (root / "venv")
-        if not _verify_venv_python(py_path, venv_dir):
-            continue
-        return data, root
-    return None, None
+    if meta.get("native"):
+        return {
+            "schema_version": RECEIPT_SCHEMA_VERSION,
+            "managed": True,
+            "native": True,
+            "backend": canonical,
+            "display_name": meta["display_name"],
+            "license": meta["license"],
+            "install_root": str(paths["install_root"]),
+            "src_dir": str(paths["repo_dir"]),
+            "repo_dir": str(paths["repo_dir"]),
+            "entrypoint_path": str(paths["venv_python"]),
+            "version": APP_VERSION,
+            "installed_at": "native-builtin",
+        }, paths["install_root"]
+
+    root = paths["install_root"]
+    receipt_path = root / RECEIPT_FILENAME
+    data = _read_json_if_valid(receipt_path)
+    if not data:
+        return None, None
+    if data.get("managed") is not True or data.get("backend") != canonical:
+        return None, None
+    recorded_root = data.get("install_root")
+    if not isinstance(recorded_root, str):
+        return None, None
+    try:
+        if validate_safe_path(recorded_root) != root:
+            return None, None
+    except Fail:
+        return None, None
+    venv_py_raw = data.get("venv_python") or data.get("entrypoint_path")
+    venv_dir_raw = data.get("venv_dir")
+    if not isinstance(venv_py_raw, str):
+        return None, None
+    py_path = Path(venv_py_raw)
+    venv_dir = Path(venv_dir_raw) if isinstance(venv_dir_raw, str) else paths["venv_dir"]
+    if not _verify_venv_python(py_path, venv_dir):
+        return None, None
+    return data, root
 
 
 def probe_managed_ready_lstat_only(backend: str, data_dir: Path) -> bool:
-    """Metadata-only (lstat, zero Path.open) check used by backend_catalog to detect managed installs."""
-    if backend not in INSTALLABLE_BACKENDS:
-        return False
+    """Metadata-only (lstat, zero Path.open) check used by backend_catalog to detect ready backends."""
     try:
-        paths = backend_paths(backend, data_dir)
+        canonical, _ = resolve_backend_name(backend)
+    except Fail:
+        return False
+    meta = INSTALLABLE_BACKENDS[canonical]
+    if meta.get("native"):
+        return True
+    try:
+        paths = backend_paths(canonical, data_dir)
     except Fail:
         return False
     receipt = paths["receipt_path"]
@@ -637,20 +708,10 @@ def probe_managed_ready_lstat_only(backend: str, data_dir: Path) -> bool:
             return False
         if _is_symlink_or_junction(paths["install_root"]) or _is_symlink_or_junction(paths["venv_dir"]):
             return False
-        if backend == "raysynapse_viewer":
-            idx_stat = (paths["repo_dir"] / "index.html").lstat()
-            wasm_stat = (paths["repo_dir"] / "viewer.wasm").lstat()
-            return (
-                stat.S_ISREG(idx_stat.st_mode)
-                and idx_stat.st_size > 0
-                and stat.S_ISREG(wasm_stat.st_mode)
-                and wasm_stat.st_size > 0
-            )
         p_stat = venv_py.lstat()
         if stat.S_ISREG(p_stat.st_mode) and p_stat.st_size > 0:
             return True
         if stat.S_ISLNK(p_stat.st_mode):
-            # Allow standard venv python symlink only if target is regular and off C:
             target = venv_py.resolve(strict=True)
             return target.is_file() and not _is_c_drive_path(target)
     except OSError:
@@ -751,20 +812,71 @@ def _rmtree_safe(path: Path) -> None:
     shutil.rmtree(path, onexc=_handle_ro) if sys.version_info >= (3, 12) else shutil.rmtree(path, onerror=_handle_ro)
 
 
+def prune_stale_tmp(tmp_dir: Path, *, max_age_seconds: int = STALE_TMP_MAX_AGE_SECONDS) -> int:
+    """Safely prune stale staging/spec temp entries older than max_age_seconds (never follows symlinks)."""
+    try:
+        safe_dir = validate_safe_path(tmp_dir)
+    except Fail:
+        return 0
+    if not safe_dir.is_dir():
+        return 0
+    cutoff = time.time() - max_age_seconds
+    removed = 0
+    prefixes = ("rocko_spec_", "ashen_spec_", "stage_", "clone_", "repo_backup_", ".tmp_")
+    try:
+        with os.scandir(safe_dir) as it:
+            for entry in it:
+                name = entry.name
+                if not name.startswith(prefixes):
+                    continue
+                try:
+                    if entry.is_symlink():
+                        continue
+                    st = entry.stat(follow_symlinks=False)
+                    if st.st_mtime >= cutoff:
+                        continue
+                    p = Path(entry.path)
+                    if entry.is_dir(follow_symlinks=False):
+                        _rmtree_safe(p)
+                    else:
+                        p.unlink(missing_ok=True)
+                    removed += 1
+                except OSError:
+                    continue
+    except OSError:
+        return removed
+    return removed
+
+
 _CACHE_RELEASE_MIN_BYTES = 4 << 20
 
 
-def _release_file_cache(handle) -> None:
-    fadvise = getattr(os, "posix_fadvise", None)
-    dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
-    if fadvise is None or dontneed is None:
+def evict_page_cache(fd_or_path: Any, *, min_bytes: int = _CACHE_RELEASE_MIN_BYTES) -> None:
+    """Evict Linux/WSL2 page cache for large files via POSIX_FADV_DONTNEED when available."""
+    if not (hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED")):
         return
     try:
-        fd = handle.fileno()
-        if os.fstat(fd).st_size >= _CACHE_RELEASE_MIN_BYTES:
-            fadvise(fd, 0, 0, dontneed)
-    except (OSError, ValueError):
+        if isinstance(fd_or_path, (str, os.PathLike)):
+            p = Path(fd_or_path)
+            if p.is_symlink() or not p.is_file():
+                return
+            if p.stat().st_size < min_bytes:
+                return
+            fd = os.open(p, os.O_RDONLY)
+            try:
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            finally:
+                os.close(fd)
+            return
+        fd = fd_or_path if isinstance(fd_or_path, int) else fd_or_path.fileno()
+        if os.fstat(fd).st_size >= min_bytes:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    except (OSError, ValueError, AttributeError):
         pass
+
+
+def _release_file_cache(handle) -> None:
+    evict_page_cache(handle)
 
 
 def _stream_file_sha256(path: Path) -> tuple[int, str]:
@@ -774,7 +886,7 @@ def _stream_file_sha256(path: Path) -> tuple[int, str]:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             total += len(chunk)
             h.update(chunk)
-        _release_file_cache(fh)
+        evict_page_cache(fh)
     return total, h.hexdigest()
 
 
@@ -788,7 +900,7 @@ def _resolve_host_python() -> str:
 def _find_git() -> str:
     raw = shutil.which("git")
     if not raw:
-        raise Fail("runtime.git_unavailable", "git is required to install 3D backends")
+        raise Fail("runtime.git_unavailable", "git is required to install GPU 3D backends")
     resolved = Path(raw).resolve()
     if not resolved.is_file() or (os.name != "nt" and _is_c_drive_path(resolved)):
         raise Fail("runtime.git_unavailable", "git binary path is unsafe or on C:")
@@ -796,7 +908,7 @@ def _find_git() -> str:
 
 
 def _scan_license_and_notice_files(repo_dir: Path) -> tuple[list[str], list[str]]:
-    """Scan repo root and immediate subdirectories (e.g. 'Ashen Core/') for LICENSE and NOTICE files."""
+    """Scan repo root and immediate subdirectories for LICENSE and NOTICE files."""
     licenses: list[str] = []
     notices: list[str] = []
     if not repo_dir.is_dir():
@@ -866,17 +978,6 @@ def _write_pth(venv_dir: Path, pth_name: str, dirs: list[Path]) -> Path:
     pth_path = validate_safe_path(sp / pth_name)
     pth_path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
     return pth_path
-
-
-def _discover_ashen_python_roots(repo_dir: Path) -> list[Path]:
-    """Discover Ashen Core import roots including '<repo>/Ashen Core/src' (space in folder name)."""
-    candidates = [
-        repo_dir / "Ashen Core" / "src",
-        repo_dir / "src",
-        repo_dir,
-    ]
-    roots = [c for c in candidates if c.is_dir()]
-    return roots or [repo_dir]
 
 
 def _build_isolated_env(tmp_dir: Path, cache_dir: Path, *, extra_pythonpath: list[Path] | None = None) -> dict[str, str]:
@@ -983,339 +1084,6 @@ def _filter_torch_requirements(req_path: Path, dest_path: Path) -> Path:
     return dest_path
 
 
-def _validate_download_url(url: str) -> str:
-    if not isinstance(url, str) or not url.strip() or len(url) > 2048:
-        raise Fail("runtime.invalid_url", "Download URL must be a bounded HTTPS URL")
-    parsed = urllib.parse.urlsplit(url.strip())
-    host = (parsed.hostname or "").lower()
-    allowed = host in ALLOWED_DOWNLOAD_HOSTS or host.endswith(".githubusercontent.com")
-    if parsed.scheme != "https" or not allowed:
-        raise Fail("runtime.invalid_url", f"Blocked non-GitHub or non-HTTPS download URL: {host or url}")
-    if parsed.username or parsed.password or parsed.port not in (None, 443):
-        raise Fail("runtime.invalid_url", "Download URL contains disallowed credentials or port")
-    return url.strip()
-
-
-class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        resolved = urllib.parse.urljoin(req.full_url, newurl)
-        _validate_download_url(resolved)
-        return super().redirect_request(req, fp, code, msg, headers, resolved)
-
-
-def _http_open(request: urllib.request.Request, timeout: int = 120):
-    opener = urllib.request.build_opener(_SafeRedirectHandler())
-    return opener.open(request, timeout=timeout)
-
-
-def _fetch_github_releases(url: str, *, timeout: int = 30) -> list[dict[str, Any]]:
-    safe_url = _validate_download_url(url)
-    req = urllib.request.Request(
-        safe_url,
-        headers={"User-Agent": VIEWER_USER_AGENT, "Accept": "application/vnd.github+json"},
-    )
-    try:
-        with _http_open(req, timeout=timeout) as resp:
-            raw = resp.read(MAX_METADATA_BYTES + 1)
-    except urllib.error.HTTPError as err:
-        raise Fail("runtime.download_failed", f"GitHub release request failed with HTTP {err.code}") from None
-    except (urllib.error.URLError, TimeoutError, OSError) as err:
-        raise Fail("runtime.download_failed", f"Network request failed: {err}") from None
-    if len(raw) > MAX_METADATA_BYTES:
-        raise Fail("runtime.size_limit", "GitHub release metadata exceeded size limit")
-    try:
-        parsed = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
-        raise Fail("runtime.invalid_metadata", "GitHub release metadata was not valid JSON") from None
-    if isinstance(parsed, dict):
-        return [parsed]
-    if not isinstance(parsed, list):
-        raise Fail("runtime.invalid_metadata", "GitHub releases response must be a JSON array")
-    return [item for item in parsed if isinstance(item, dict)]
-
-
-def _fetch_text(url: str, *, timeout: int = 30) -> str:
-    safe_url = _validate_download_url(url)
-    req = urllib.request.Request(safe_url, headers={"User-Agent": VIEWER_USER_AGENT})
-    try:
-        with _http_open(req, timeout=timeout) as resp:
-            raw = resp.read(MAX_METADATA_BYTES + 1)
-    except (urllib.error.URLError, TimeoutError, OSError) as err:
-        raise Fail("runtime.download_failed", f"Checksum download failed: {err}") from None
-    if len(raw) > MAX_METADATA_BYTES:
-        raise Fail("runtime.size_limit", "Checksum file exceeded size limit")
-    return raw.decode("utf-8", errors="replace")
-
-
-def _download_stream_sha256(url: str, dest: Path, *, timeout: int = 120) -> tuple[str, int]:
-    safe_url = _validate_download_url(url)
-    safe_dest = validate_safe_path(dest)
-    req = urllib.request.Request(safe_url, headers={"User-Agent": VIEWER_USER_AGENT})
-    hasher = hashlib.sha256()
-    total = 0
-    try:
-        with _http_open(req, timeout=timeout) as resp, safe_dest.open("wb") as out:
-            while True:
-                chunk = resp.read(256 * 1024)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > MAX_VIEWER_DOWNLOAD_BYTES:
-                    raise Fail("runtime.size_limit", "Viewer archive exceeded download size limit")
-                out.write(chunk)
-                hasher.update(chunk)
-            out.flush()
-            _release_file_cache(out)
-    except Fail:
-        safe_dest.unlink(missing_ok=True)
-        raise
-    except (urllib.error.URLError, TimeoutError, OSError) as err:
-        safe_dest.unlink(missing_ok=True)
-        raise Fail("runtime.download_failed", f"Viewer archive download failed: {err}") from None
-    if total == 0:
-        safe_dest.unlink(missing_ok=True)
-        raise Fail("runtime.download_failed", "Downloaded archive was empty")
-    return hasher.hexdigest(), total
-
-
-def _parse_sha256_for_asset(text: str, asset_name: str) -> str:
-    pattern = re.compile(r"^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$")
-    base = Path(asset_name).name
-    for line in text.splitlines():
-        m = pattern.match(line.strip())
-        if not m:
-            continue
-        digest_hex, name_col = m.group(1).lower(), m.group(2).strip()
-        if name_col == asset_name or Path(name_col).name == base:
-            return digest_hex
-    raise Fail("runtime.checksum_invalid", f"Could not find a SHA-256 entry for {asset_name}")
-
-
-def _safe_extract_viewer_zip(archive_path: Path, dest_dir: Path) -> list[str]:
-    safe_dest = validate_safe_path(dest_dir)
-    safe_dest.mkdir(parents=True, exist_ok=True)
-    dest_resolved = safe_dest.resolve()
-    total_bytes = 0
-    extracted: list[str] = []
-    try:
-        zf = zipfile.ZipFile(archive_path, mode="r")
-    except (zipfile.BadZipFile, OSError) as err:
-        raise Fail("runtime.unsafe_archive", f"Invalid viewer zip archive: {err}") from None
-    with zf:
-        infos = zf.infolist()
-        if len(infos) > MAX_VIEWER_EXTRACTED_FILES:
-            raise Fail("runtime.size_limit", "Viewer zip exceeded file count limit")
-        for info in infos:
-            mode = (info.external_attr >> 16) & 0o170000
-            if mode == 0o120000:
-                raise Fail("runtime.unsafe_archive", f"Viewer zip contains disallowed symlink: {info.filename}")
-            raw_name = info.filename.replace("\\", "/")
-            if not raw_name or raw_name.startswith("/") or re.match(r"^[A-Za-z]:", raw_name) or "\x00" in raw_name:
-                raise Fail("runtime.unsafe_archive", f"Viewer zip contains unsafe path: {info.filename}")
-            parts = [p for p in raw_name.split("/") if p and p != "."]
-            if not parts:
-                continue
-            if any(p == ".." or p.lower() in {".git", ".ssh", ".env"} for p in parts):
-                raise Fail("runtime.unsafe_archive", f"Viewer zip contains traversal or sensitive path: {info.filename}")
-            target = (dest_resolved / Path(*parts)).resolve()
-            if not target.is_relative_to(dest_resolved):
-                raise Fail("runtime.unsafe_archive", f"Viewer zip entry escapes destination: {info.filename}")
-            if info.is_dir():
-                target.mkdir(parents=True, exist_ok=True)
-                continue
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with zf.open(info, "r") as src, target.open("wb") as out:
-                while True:
-                    chunk = src.read(256 * 1024)
-                    if not chunk:
-                        break
-                    total_bytes += len(chunk)
-                    if total_bytes > MAX_VIEWER_EXTRACTED_BYTES:
-                        raise Fail("runtime.size_limit", "Viewer zip exceeded extracted byte limit")
-                    out.write(chunk)
-            extracted.append("/".join(parts))
-    return extracted
-
-
-def _select_raysynapse_viewer_assets(releases: list[dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
-    for release in releases:
-        if not isinstance(release, dict) or release.get("draft"):
-            continue
-        assets = release.get("assets")
-        if not isinstance(assets, list):
-            continue
-        archive = next(
-            (
-                a for a in assets
-                if isinstance(a, dict)
-                and isinstance(a.get("name"), str)
-                and fnmatch.fnmatch(a["name"], "raysynapse-*-web.zip")
-                and a.get("browser_download_url")
-            ),
-            None,
-        )
-        if archive is None:
-            continue
-        checksum = next(
-            (
-                a for a in assets
-                if isinstance(a, dict)
-                and isinstance(a.get("name"), str)
-                and (a["name"] == "SHA256SUMS.txt" or "sha256" in a["name"].lower())
-                and a.get("browser_download_url")
-            ),
-            None,
-        )
-        if checksum is None:
-            raise Fail("runtime.checksum_missing", "RaySynapse release is missing SHA256SUMS.txt")
-        return release, archive, checksum
-    raise Fail("runtime.asset_missing", "No RaySynapse release contained a raysynapse-*-web.zip asset")
-
-
-def _install_raysynapse_viewer_sync(
-    data_dir: Path,
-    *,
-    timeout: int,
-    effective_pid: int,
-) -> dict[str, Any]:
-    meta = INSTALLABLE_BACKENDS["raysynapse_viewer"]
-    paths = backend_paths("raysynapse_viewer", data_dir)
-    paths["state_dir"].mkdir(parents=True, exist_ok=True)
-    paths["tmp_dir"].mkdir(parents=True, exist_ok=True)
-    started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-
-    def write_state(state: str, phase: str, *, error: str = "", finished: bool = False) -> None:
-        payload: dict[str, Any] = {
-            "backend": "raysynapse_viewer",
-            "state": state,
-            "phase": phase,
-            "pid": None if finished else effective_pid,
-            "started_at": started_at,
-            "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "install_path": str(paths["install_root"]),
-            "repo_path": str(paths["repo_dir"]),
-            "venv_dir": str(paths["venv_dir"]),
-            "shared_runtime": True,
-            "reuse_system_torch": False,
-            "error": error,
-        }
-        if finished:
-            payload["finished_at"] = payload["updated_at"]
-        _atomic_write_json(paths["state_path"], payload)
-
-    write_state("installing", "fetching_release")
-    stage_dir = validate_safe_path(paths["tmp_dir"] / f"stage_viewer_{uuid.uuid4().hex[:8]}")
-    stage_dir.mkdir(parents=True, exist_ok=True)
-    backup_web: Path | None = None
-
-    with paths["log_path"].open("w", encoding="utf-8") as log_fh:
-        log_fh.write(
-            f"=== Rocko 3D Studio v0.4.5 Installer: {meta['display_name']} (raysynapse_viewer) ===\n"
-            f"Releases API: {RAYSYNAPSE_RELEASES_API}\n"
-            f"Install root: {paths['install_root']}\n"
-        )
-        log_fh.flush()
-        try:
-            releases = _fetch_github_releases(RAYSYNAPSE_RELEASES_API, timeout=min(timeout, 45))
-            release, archive_asset, checksum_asset = _select_raysynapse_viewer_assets(releases)
-            tag = str(release.get("tag_name") or release.get("name") or "latest")
-            archive_name = str(archive_asset["name"])
-            log_fh.write(f"Selected release {tag}: {archive_name}\n")
-            log_fh.flush()
-
-            write_state("installing", "downloading")
-            zip_path = stage_dir / "raysynapse-web.zip"
-            actual_sha256, size_bytes = _download_stream_sha256(
-                archive_asset["browser_download_url"], zip_path, timeout=min(timeout, 120)
-            )
-            checksum_text = _fetch_text(checksum_asset["browser_download_url"], timeout=min(timeout, 45))
-            expected_sha256 = _parse_sha256_for_asset(checksum_text, archive_name)
-            if not hmac.compare_digest(actual_sha256, expected_sha256):
-                raise Fail(
-                    "runtime.checksum_mismatch",
-                    f"SHA-256 verification failed for {archive_name} (expected {expected_sha256}, got {actual_sha256})",
-                )
-            log_fh.write(f"SHA-256 verified: {actual_sha256} ({size_bytes} bytes)\n")
-            log_fh.flush()
-
-            write_state("installing", "extracting")
-            extracted_web = stage_dir / "web"
-            extracted_files = _safe_extract_viewer_zip(zip_path, extracted_web)
-            required_files = ("index.html", "viewer.js", "viewer.wasm", "viewer.data")
-            missing_req = [f for f in required_files if not (extracted_web / f).is_file() or (extracted_web / f).stat().st_size <= 0]
-            if missing_req:
-                raise Fail(
-                    "runtime.archive_incomplete",
-                    f"RaySynapse viewer zip missing required files: {', '.join(missing_req)}",
-                )
-
-            write_state("installing", "finalizing")
-            paths["repo_dir"].parent.mkdir(parents=True, exist_ok=True)
-            if paths["repo_dir"].exists():
-                backup_web = validate_safe_path(paths["tmp_dir"] / f"web_backup_{uuid.uuid4().hex[:8]}")
-                os.replace(paths["repo_dir"], backup_web)
-            try:
-                os.replace(extracted_web, paths["repo_dir"])
-            except Exception:
-                if backup_web is not None and backup_web.exists() and not paths["repo_dir"].exists():
-                    os.replace(backup_web, paths["repo_dir"])
-                raise
-            finally:
-                if backup_web is not None and backup_web.exists():
-                    shutil.rmtree(backup_web, ignore_errors=True)
-
-            license_files, notice_files = _scan_license_and_notice_files(paths["repo_dir"])
-            installed_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-            receipt: dict[str, Any] = {
-                "schema_version": RECEIPT_SCHEMA_VERSION,
-                "managed": True,
-                "backend": "raysynapse_viewer",
-                "display_name": meta["display_name"],
-                "repo": meta["repo"],
-                "upstream_url": meta["upstream_url"],
-                "license": meta["license"],
-                "license_url": meta["license_url"],
-                "attribution": meta["attribution"],
-                "license_accepted": True,
-                "installed_at": installed_at,
-                "shared": True,
-                "shared_apps": list(meta["shared_apps"]),
-                "install_root": str(paths["install_root"]),
-                "src_dir": str(paths["repo_dir"]),
-                "repo_dir": str(paths["repo_dir"]),
-                "viewer_dir": str(paths["repo_dir"]),
-                "entrypoint_path": str(paths["repo_dir"] / "index.html"),
-                "asset_name": archive_name,
-                "archive_sha256": actual_sha256,
-                "archive_size_bytes": size_bytes,
-                "checksum_verified": True,
-                "version": tag.lstrip("v"),
-                "tag": tag,
-                "file_count": len(extracted_files),
-                "license_files": license_files,
-                "notice_files": notice_files,
-                "verification": {
-                    "required_files": list(required_files),
-                    "viewer_wasm_bytes": (paths["repo_dir"] / "viewer.wasm").stat().st_size,
-                    "viewer_data_bytes": (paths["repo_dir"] / "viewer.data").stat().st_size,
-                },
-            }
-            _atomic_write_json(paths["receipt_path"], receipt)
-            log_fh.write(f"=== Install complete: raysynapse_viewer ({receipt['version']}) ===\n")
-            log_fh.flush()
-            write_state("ready", "complete", finished=True)
-            return receipt
-        except Exception as exc:
-            err_msg = exc.message if isinstance(exc, Fail) else f"{type(exc).__name__}: {exc}"
-            log_fh.write(f"[FAILED] {err_msg}\n")
-            log_fh.flush()
-            write_state("failed", "failed", error=err_msg[:500], finished=True)
-            raise
-        finally:
-            if stage_dir.exists():
-                shutil.rmtree(stage_dir, ignore_errors=True)
-
-
 def run_install_sync(
     backend: str,
     data_dir: Path,
@@ -1324,18 +1092,21 @@ def run_install_sync(
     timeout_seconds: int | None = None,
     pid: int | None = None,
 ) -> dict[str, Any]:
-    """Execute the complete clone -> venv -> pip -> verify -> atomic install.json workflow."""
-    meta = get_backend_meta(backend)
-    paths = backend_paths(backend, data_dir)
+    """Execute the complete clone -> venv -> pip -> verify -> atomic install.json workflow for GPU backends."""
+    canonical, _ = resolve_backend_name(backend)
+    meta = INSTALLABLE_BACKENDS[canonical]
+    if meta.get("native"):
+        receipt, _ = read_verified_receipt(canonical, data_dir)
+        return receipt or {"backend": canonical, "native": True, "version": APP_VERSION}
+
+    paths = backend_paths(canonical, data_dir)
     timeout = timeout_seconds or int(meta["default_timeout"])
     effective_pid = pid if pid is not None else os.getpid()
 
-    if backend == "raysynapse_viewer":
-        return _install_raysynapse_viewer_sync(data_dir, timeout=timeout, effective_pid=effective_pid)
-
     paths["state_dir"].mkdir(parents=True, exist_ok=True)
     paths["tmp_dir"].mkdir(parents=True, exist_ok=True)
-    if backend == "trellis2":
+    prune_stale_tmp(paths["tmp_dir"])
+    if canonical == "trellis2":
         for sub in ("home", "tmp", "hf/hub", "torch", "pip"):
             (paths["cache_dir"] / sub).mkdir(parents=True, exist_ok=True)
 
@@ -1343,7 +1114,7 @@ def run_install_sync(
 
     def write_state(state: str, phase: str, *, error: str = "", finished: bool = False) -> None:
         payload: dict[str, Any] = {
-            "backend": backend,
+            "backend": canonical,
             "state": state,
             "phase": phase,
             "pid": None if finished else effective_pid,
@@ -1352,7 +1123,7 @@ def run_install_sync(
             "install_path": str(paths["install_root"]),
             "repo_path": str(paths["repo_dir"]),
             "venv_dir": str(paths["venv_dir"]),
-            "shared_runtime": bool(meta["shared"]),
+            "shared_runtime": False,
             "reuse_system_torch": bool(reuse_system_torch) if meta["gpu"] else False,
             "error": error,
         }
@@ -1368,7 +1139,7 @@ def run_install_sync(
 
     with paths["log_path"].open("w", encoding="utf-8") as log_fh:
         log_fh.write(
-            f"=== Rocko 3D Studio v0.4.5 Installer: {meta['display_name']} ({backend}) ===\n"
+            f"=== Rocko 3D Studio v{APP_VERSION} Installer: {meta['display_name']} ({canonical}) ===\n"
             f"Repo: {meta['git_url']}\n"
             f"Install root: {paths['install_root']}\n"
             f"Repo path: {paths['repo_dir']}\n"
@@ -1453,107 +1224,70 @@ def run_install_sync(
             # 3. Install dependencies into isolated venv (TMPDIR / PIP_CACHE_DIR strictly inside .tmp!)
             write_state("installing", "installing_packages")
             pip_base = [str(venv_python), "-m", "pip", "install", "--no-input", "--cache-dir", env["PIP_CACHE_DIR"]]
-
-            if backend == "ashen_core":
-                # Install core ModernGL + Pillow + NumPy + Trimesh deps cleanly (avoid upstream >=3.14.10 pin)
-                pkgs = list(meta["pip_packages"])
+            has_system_torch = use_sys_site and _check_system_torch_in_venv(venv_python, paths["state_dir"], env)
+            if meta["pip_packages"]:
                 _run_step(
-                    [*pip_base, *pkgs],
-                    cwd=paths["install_root"],
+                    [*pip_base, *meta["pip_packages"]],
+                    cwd=paths["state_dir"],
                     env=env,
                     log_fh=log_fh,
                     timeout=timeout,
-                    label="pip install ashen_core deps",
+                    label=f"pip install {canonical} base deps",
                 )
-                ashen_roots = _discover_ashen_python_roots(paths["repo_dir"])
-                pth_file = _write_pth(paths["venv_dir"], "ashen_core_rocko.pth", ashen_roots)
-                log_fh.write(f"Wrote Ashen Core .pth file: {pth_file} -> {[str(r) for r in ashen_roots]}\n")
-                log_fh.flush()
-            else:
-                has_system_torch = use_sys_site and _check_system_torch_in_venv(venv_python, paths["state_dir"], env)
-                if meta["pip_packages"]:
-                    _run_step(
-                        [*pip_base, *meta["pip_packages"]],
-                        cwd=paths["state_dir"],
-                        env=env,
-                        log_fh=log_fh,
-                        timeout=timeout,
-                        label=f"pip install {backend} base deps",
+            req_file = paths["repo_dir"] / "requirements.txt"
+            if req_file.is_file():
+                effective_req = req_file
+                if has_system_torch:
+                    effective_req = _filter_torch_requirements(
+                        req_file, paths["tmp_dir"] / "filtered_requirements.txt"
                     )
-                req_file = paths["repo_dir"] / "requirements.txt"
-                if req_file.is_file():
-                    effective_req = req_file
-                    if has_system_torch:
-                        effective_req = _filter_torch_requirements(
-                            req_file, paths["tmp_dir"] / "filtered_requirements.txt"
-                        )
-                        log_fh.write("Reusing system PyTorch (--system-site-packages); filtered torch pins.\n")
-                        log_fh.flush()
-                    if effective_req.read_text(encoding="utf-8", errors="replace").strip():
-                        _run_step(
-                            [*pip_base, "-r", str(effective_req)],
-                            cwd=paths["repo_dir"],
-                            env=env,
-                            log_fh=log_fh,
-                            timeout=timeout,
-                            label=f"pip install {backend} requirements.txt",
-                        )
-                elif (paths["repo_dir"] / "pyproject.toml").is_file() or (paths["repo_dir"] / "setup.py").is_file():
-                    editable_cmd = [*pip_base, "--upgrade-strategy", "only-if-needed"]
-                    if has_system_torch:
-                        log_fh.write(
-                            "Reusing system PyTorch via --system-site-packages; installing non-torch dependencies.\n"
-                        )
-                        log_fh.flush()
-                    editable_cmd.extend(["-e", str(paths["repo_dir"])])
+                    log_fh.write("Reusing system PyTorch (--system-site-packages); filtered torch pins.\n")
+                    log_fh.flush()
+                if effective_req.read_text(encoding="utf-8", errors="replace").strip():
                     _run_step(
-                        editable_cmd,
+                        [*pip_base, "-r", str(effective_req)],
                         cwd=paths["repo_dir"],
                         env=env,
                         log_fh=log_fh,
                         timeout=timeout,
-                        label=f"pip install -e {backend}",
+                        label=f"pip install {canonical} requirements.txt",
                     )
-                _write_pth(paths["venv_dir"], f"{backend}_rocko.pth", [paths["repo_dir"]])
+            elif (paths["repo_dir"] / "pyproject.toml").is_file() or (paths["repo_dir"] / "setup.py").is_file():
+                editable_cmd = [*pip_base, "--upgrade-strategy", "only-if-needed"]
+                if has_system_torch:
+                    log_fh.write(
+                        "Reusing system PyTorch via --system-site-packages; installing non-torch dependencies.\n"
+                    )
+                    log_fh.flush()
+                editable_cmd.extend(["-e", str(paths["repo_dir"])])
+                _run_step(
+                    editable_cmd,
+                    cwd=paths["repo_dir"],
+                    env=env,
+                    log_fh=log_fh,
+                    timeout=timeout,
+                    label=f"pip install -e {canonical}",
+                )
+            _write_pth(paths["venv_dir"], f"{canonical}_rocko.pth", [paths["repo_dir"]])
 
             # 4. Verify installed environment
             write_state("installing", "verifying")
-            if backend == "ashen_core":
-                verify_code = (
-                    "import importlib, json\n"
-                    "info = {'modules': {}, 'ashen_module': ''}\n"
-                    "for mod in ('moderngl', 'PIL', 'numpy', 'trimesh'):\n"
-                    "    m = importlib.import_module(mod)\n"
-                    "    info['modules'][mod] = getattr(m, '__version__', 'ok')\n"
-                    "for cand in ('ashen_core', 'ashen'):\n"
-                    "    try:\n"
-                    "        m = importlib.import_module(cand)\n"
-                    "        info['ashen_module'] = cand\n"
-                    "        info['ashen_file'] = getattr(m, '__file__', '')\n"
-                    "        break\n"
-                    "    except ImportError:\n"
-                    "        pass\n"
-                    "print(json.dumps(info))\n"
-                )
-            else:
-                verify_code = (
-                    "import json, sys\n"
-                    "info = {'python': sys.version.split()[0]}\n"
-                    "try:\n"
-                    "    import torch\n"
-                    "    info['torch'] = getattr(torch, '__version__', 'ok')\n"
-                    "    info['cuda_available'] = bool(torch.cuda.is_available())\n"
-                    "except Exception:\n"
-                    "    info['torch'] = None\n"
-                    "    info['cuda_available'] = False\n"
-                    "print(json.dumps(info))\n"
-                )
+            verify_code = (
+                "import json, sys\n"
+                "info = {'python': sys.version.split()[0]}\n"
+                "try:\n"
+                "    import torch\n"
+                "    info['torch'] = getattr(torch, '__version__', 'ok')\n"
+                "    info['cuda_available'] = bool(torch.cuda.is_available())\n"
+                "except Exception:\n"
+                "    info['torch'] = None\n"
+                "    info['cuda_available'] = False\n"
+                "print(json.dumps(info))\n"
+            )
             verify_env = _build_isolated_env(
                 paths["tmp_dir"],
                 paths["cache_dir"],
-                extra_pythonpath=_discover_ashen_python_roots(paths["repo_dir"])
-                if backend == "ashen_core"
-                else [paths["repo_dir"]],
+                extra_pythonpath=[paths["repo_dir"]],
             )
             verify_res = _run_step(
                 [str(venv_python), "-c", verify_code],
@@ -1561,7 +1295,7 @@ def run_install_sync(
                 env=verify_env,
                 log_fh=log_fh,
                 timeout=min(timeout, 90),
-                label=f"verify {backend}",
+                label=f"verify {canonical}",
             )
             verification: dict[str, Any] = {}
             for line in reversed((verify_res.stdout or "").splitlines()):
@@ -1573,13 +1307,13 @@ def run_install_sync(
                     except ValueError:
                         pass
 
-            # 5. Write atomic install.json receipt (Motion Studio & 3D Studio compatible!)
+            # 5. Write atomic install.json receipt
             write_state("installing", "finalizing")
             installed_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             receipt: dict[str, Any] = {
                 "schema_version": RECEIPT_SCHEMA_VERSION,
                 "managed": True,
-                "backend": backend,
+                "backend": canonical,
                 "display_name": meta["display_name"],
                 "repo": meta["repo"],
                 "upstream_url": meta["upstream_url"],
@@ -1588,7 +1322,7 @@ def run_install_sync(
                 "attribution": meta["attribution"],
                 "license_accepted": True,
                 "installed_at": installed_at,
-                "shared": bool(meta["shared"]),
+                "shared": False,
                 "shared_apps": list(meta["shared_apps"]),
                 "install_root": str(paths["install_root"]),
                 "src_dir": str(paths["repo_dir"]),
@@ -1604,17 +1338,13 @@ def run_install_sync(
                 "verification": verification,
                 "smoke_check": {"passed": True, "output": json.dumps(verification)[:400]},
             }
-            if "sample_art_license" in meta:
-                receipt["sample_art_license"] = meta["sample_art_license"]
-
             _atomic_write_json(paths["receipt_path"], receipt)
 
-            # Write non-empty managed entrypoint marker for legacy catalog probes (non-trellis2)
-            if not meta["shared"] and backend != "trellis2":
+            if canonical != "trellis2":
                 ep_file = validate_safe_path(paths["state_dir"] / "entrypoint")
-                ep_file.write_text(f"# Managed by Rocko 3D Studio v0.4.5\nvenv_python={venv_python}\n", encoding="utf-8")
+                ep_file.write_text(f"# Managed by Rocko 3D Studio v{APP_VERSION}\nvenv_python={venv_python}\n", encoding="utf-8")
 
-            log_fh.write(f"=== Install complete: {backend} ({receipt['version']}) ===\n")
+            log_fh.write(f"=== Install complete: {canonical} ({receipt['version']}) ===\n")
             log_fh.flush()
             write_state("ready", "complete", finished=True)
             return receipt
@@ -1629,12 +1359,56 @@ def run_install_sync(
                 shutil.rmtree(staging_clone, ignore_errors=True)
 
 
-def _format_status(backend: str, data_dir: Path, *, log_lines: int = 40) -> dict[str, Any]:
-    meta = get_backend_meta(backend)
-    paths = backend_paths(backend, data_dir)
-    receipt, found_root = read_verified_receipt(backend, data_dir)
+def _format_status(
+    backend: str,
+    data_dir: Path,
+    *,
+    log_lines: int = 40,
+    max_log_bytes: int = MAX_LOG_TAIL_SINGLE_BYTES,
+    migrated_from: str | None = None,
+) -> dict[str, Any]:
+    canonical, alias_from = resolve_backend_name(backend)
+    eff_migrated = migrated_from or alias_from
+    meta = INSTALLABLE_BACKENDS[canonical]
+    paths = backend_paths(canonical, data_dir)
+
+    if meta.get("native"):
+        entry: dict[str, Any] = {
+            "backend": canonical,
+            "display_name": meta["display_name"],
+            "repo": meta["repo"],
+            "upstream_url": meta["upstream_url"],
+            "role": meta["role"],
+            "license": meta["license"],
+            "license_url": meta["license_url"],
+            "license_text": meta["license_text"],
+            "regional_notice": "",
+            "shared_runtime": False,
+            "native": True,
+            "gpu": False,
+            "state": "ready",
+            "phase": "native_builtin",
+            "ready": True,
+            "active": False,
+            "pid": 0,
+            "installed_path": str(paths["install_root"]),
+            "install_path": str(paths["install_root"]),
+            "repo_path": str(paths["repo_dir"]),
+            "venv_python": str(paths["venv_python"]),
+            "version": APP_VERSION,
+            "installed_at": "native-builtin",
+            "notice_files": [],
+            "log_tail": "",
+            "error_message": "",
+            "notes": "Built-in 100% MIT native Rocko engine — ready immediately with zero external download.",
+        }
+        if eff_migrated:
+            entry["migrated_from"] = eff_migrated
+        return entry
+
+    receipt, found_root = read_verified_receipt(canonical, data_dir)
     state_data = _read_json_if_valid(paths["state_path"])
-    log_tail = _read_log_tail(paths["log_path"], max_lines=log_lines)
+    log_tail = _read_log_tail(paths["log_path"], max_lines=log_lines, max_bytes=max_log_bytes)
 
     state = "not_installed"
     phase = "idle"
@@ -1646,7 +1420,7 @@ def _format_status(backend: str, data_dir: Path, *, log_lines: int = 40) -> dict
         raw_state = str(state_data.get("state") or "not_installed")
         phase = str(state_data.get("phase") or "idle")
         raw_pid = state_data.get("pid")
-        error_message = str(state_data.get("error") or "")
+        error_message = _truncate_head_bytes(_sanitize_log_text(str(state_data.get("error") or "")), MAX_ERROR_MSG_BYTES)
         if raw_state == "installing":
             if _is_pid_alive(raw_pid):
                 state = "installing"
@@ -1667,9 +1441,8 @@ def _format_status(backend: str, data_dir: Path, *, log_lines: int = 40) -> dict
         phase = "complete"
         error_message = ""
 
-    # Additional note for TRELLIS.2 weights readiness
     notes = ""
-    if backend == "trellis2" and state == "ready":
+    if canonical == "trellis2" and state == "ready":
         miss = runner.missing(data_dir)
         if "weights" in miss:
             notes = "Runtime & source ready; stage TRELLIS.2-4B weights in data/runtime/cache/hf/hub for generate_3d."
@@ -1688,8 +1461,8 @@ def _format_status(backend: str, data_dir: Path, *, log_lines: int = 40) -> dict
         else str(paths["venv_python"])
     )
 
-    return {
-        "backend": backend,
+    out = {
+        "backend": canonical,
         "display_name": meta["display_name"],
         "repo": meta["repo"],
         "upstream_url": meta["upstream_url"],
@@ -1698,7 +1471,8 @@ def _format_status(backend: str, data_dir: Path, *, log_lines: int = 40) -> dict
         "license_url": meta["license_url"],
         "license_text": meta["license_text"],
         "regional_notice": meta["regional_notice"],
-        "shared_runtime": bool(meta["shared"]),
+        "shared_runtime": False,
+        "native": False,
         "gpu": bool(meta["gpu"]),
         "state": state,
         "phase": phase,
@@ -1716,6 +1490,9 @@ def _format_status(backend: str, data_dir: Path, *, log_lines: int = 40) -> dict
         "error_message": error_message,
         "notes": notes,
     }
+    if eff_migrated:
+        out["migrated_from"] = eff_migrated
+    return out
 
 
 def backend_install_status(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
@@ -1727,11 +1504,21 @@ def backend_install_status(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, 
 
     backend = a.get("backend")
     if backend is not None:
-        status = _format_status(backend, data_dir, log_lines=log_lines)
+        canonical, migrated_from = resolve_backend_name(backend)
+        status = _format_status(
+            canonical,
+            data_dir,
+            log_lines=log_lines,
+            max_log_bytes=MAX_LOG_TAIL_SINGLE_BYTES,
+            migrated_from=migrated_from,
+        )
         status["shared_runtimes_dir"] = str(shared_dir)
         return status
 
-    items = [_format_status(name, data_dir, log_lines=min(log_lines, 30)) for name in BACKEND_ORDER]
+    items = [
+        _format_status(name, data_dir, log_lines=min(log_lines, 30), max_log_bytes=MAX_LOG_TAIL_ALL_BYTES)
+        for name in BACKEND_ORDER
+    ]
     return {
         "shared_runtimes_dir": str(shared_dir),
         "backends": items,
@@ -1741,8 +1528,17 @@ def backend_install_status(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, 
 def backend_install(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
     if ctx.get("read_only"):
         raise Fail("tri.read_only", "App is in read-only mode")
-    backend = a.get("backend")
-    meta = get_backend_meta(backend)
+    raw_backend = a.get("backend")
+    canonical, migrated_from = resolve_backend_name(raw_backend)
+    meta = INSTALLABLE_BACKENDS[canonical]
+
+    # Native MIT engines require zero downloads and are ready immediately
+    if meta.get("native"):
+        data_dir = validate_safe_path(Path(ctx["db_path"]).parent.parent / "data")
+        status = _format_status(canonical, data_dir, migrated_from=migrated_from)
+        status["already_running"] = False
+        status["already_installed"] = True
+        return status
 
     accept_license = a.get("accept_license", False)
     if accept_license is not True:
@@ -1755,7 +1551,7 @@ def backend_install(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         raise Fail(
             "runtime.license_required",
             msg,
-            backend=backend,
+            backend=canonical,
             license=meta["license"],
             license_url=meta["license_url"],
             license_text=meta["license_text"],
@@ -1777,26 +1573,23 @@ def backend_install(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         raise Fail("tri.invalid", f"timeout_seconds must be an integer in 30..{MAX_TIMEOUT}")
 
     data_dir = validate_safe_path(Path(ctx["db_path"]).parent.parent / "data")
-    paths = backend_paths(backend, data_dir)
+    paths = backend_paths(canonical, data_dir)
 
     if background:
         with _install_spawn_lock(paths):
-            # Guard against concurrent install under lock
             active_pid = _active_install_pid(paths)
             if active_pid is not None:
-                status = _format_status(backend, data_dir)
+                status = _format_status(canonical, data_dir)
                 status["already_running"] = True
                 status["already_installed"] = False
                 return status
 
-            # Guard against active run when force=True
             if force and _active_run_pid(paths) is not None:
-                raise Fail("runtime.busy", f"Cannot reinstall {backend} while a run job is active")
+                raise Fail("runtime.busy", f"Cannot reinstall {canonical} while a run job is active")
 
-            # Deduplicate if already installed & verified
-            existing_receipt, _ = read_verified_receipt(backend, data_dir)
+            existing_receipt, _ = read_verified_receipt(canonical, data_dir)
             if existing_receipt is not None and not force:
-                status = _format_status(backend, data_dir)
+                status = _format_status(canonical, data_dir)
                 status["already_running"] = False
                 status["already_installed"] = True
                 return status
@@ -1806,6 +1599,7 @@ def backend_install(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
 
             paths["state_dir"].mkdir(parents=True, exist_ok=True)
             paths["tmp_dir"].mkdir(parents=True, exist_ok=True)
+            prune_stale_tmp(paths["tmp_dir"])
             worker_script = Path(__file__).resolve().with_name("backend_installer_worker.py")
             if not worker_script.is_file():
                 raise Fail("tri.internal", "Missing backend_installer_worker.py")
@@ -1814,7 +1608,7 @@ def backend_install(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
             _atomic_write_json(
                 paths["state_path"],
                 {
-                    "backend": backend,
+                    "backend": canonical,
                     "state": "installing",
                     "phase": "starting",
                     "pid": 0,
@@ -1823,7 +1617,7 @@ def backend_install(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
                     "install_path": str(paths["install_root"]),
                     "repo_path": str(paths["repo_dir"]),
                     "venv_dir": str(paths["venv_dir"]),
-                    "shared_runtime": bool(meta["shared"]),
+                    "shared_runtime": False,
                     "reuse_system_torch": bool(reuse_system_torch) if meta["gpu"] else False,
                     "error": "",
                 },
@@ -1835,7 +1629,7 @@ def backend_install(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
                 host_py,
                 str(worker_script),
                 "--backend",
-                backend,
+                canonical,
                 "--data-dir",
                 str(data_dir),
                 "--timeout",
@@ -1853,7 +1647,6 @@ def backend_install(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
                 "start_new_session": True,
             }
             proc = subprocess.Popen(cmd, **popen_kwargs)
-            # Only fill in pid if the worker hasn't already transitioned past starting
             current_state = _read_json_if_valid(paths["state_path"])
             if (
                 current_state is None
@@ -1866,7 +1659,7 @@ def backend_install(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
                 _atomic_write_json(
                     paths["state_path"],
                     {
-                        "backend": backend,
+                        "backend": canonical,
                         "state": "installing",
                         "phase": "starting",
                         "pid": proc.pid,
@@ -1875,12 +1668,13 @@ def backend_install(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
                         "install_path": str(paths["install_root"]),
                         "repo_path": str(paths["repo_dir"]),
                         "venv_dir": str(paths["venv_dir"]),
-                        "shared_runtime": bool(meta["shared"]),
+                        "shared_runtime": False,
                         "reuse_system_torch": bool(reuse_system_torch) if meta["gpu"] else False,
                         "error": "",
                     },
                 )
-        status = _format_status(backend, data_dir)
+        store.bump_state(ctx.get("db_path"), "backend_install", canonical)
+        status = _format_status(canonical, data_dir)
         status["already_running"] = False
         status["already_installed"] = False
         return status
@@ -1889,17 +1683,17 @@ def backend_install(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
     with _install_spawn_lock(paths):
         active_pid = _active_install_pid(paths)
         if active_pid is not None:
-            status = _format_status(backend, data_dir)
+            status = _format_status(canonical, data_dir)
             status["already_running"] = True
             status["already_installed"] = False
             return status
 
         if force and _active_run_pid(paths) is not None:
-            raise Fail("runtime.busy", f"Cannot reinstall {backend} while a run job is active")
+            raise Fail("runtime.busy", f"Cannot reinstall {canonical} while a run job is active")
 
-        existing_receipt, _ = read_verified_receipt(backend, data_dir)
+        existing_receipt, _ = read_verified_receipt(canonical, data_dir)
         if existing_receipt is not None and not force:
-            status = _format_status(backend, data_dir)
+            status = _format_status(canonical, data_dir)
             status["already_running"] = False
             status["already_installed"] = True
             return status
@@ -1908,50 +1702,185 @@ def backend_install(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
             paths["receipt_path"].unlink(missing_ok=True)
 
         run_install_sync(
-            backend,
+            canonical,
             data_dir,
             reuse_system_torch=reuse_system_torch,
             timeout_seconds=timeout_seconds,
         )
-    status = _format_status(backend, data_dir)
+    store.bump_state(ctx.get("db_path"), "backend_install", canonical)
+    status = _format_status(canonical, data_dir)
     status["already_running"] = False
     status["already_installed"] = False
     return status
 
 
+def _assert_legacy_dir_idle(target: Path, label: str) -> None:
+    """Refuse removing a legacy runtime directory if an install or run lock PID is still alive."""
+    legacy_state = _read_json_if_valid(target / STATE_FILENAME)
+    if legacy_state and legacy_state.get("state") == "installing" and _is_pid_alive(legacy_state.get("pid")):
+        raise Fail(
+            "runtime.busy",
+            f"Cannot remove legacy {label} while an installation is active (pid {legacy_state.get('pid')})",
+        )
+    lock_candidates: list[Path] = [target / RUN_LOCK_FILENAME]
+    if target.is_dir():
+        lock_candidates.extend(sorted(target.glob("run_active_*.json")))
+    for lock_path in lock_candidates:
+        lock_data = _read_json_if_valid(lock_path)
+        if lock_data and _is_pid_alive(lock_data.get("pid")):
+            raise Fail(
+                "runtime.busy",
+                f"Cannot remove legacy {label} while a run job is active (pid {lock_data.get('pid')})",
+            )
+
+
+def _remove_legacy_shared_dir(raw_backend: str, data_dir: Path, ctx: dict[str, Any]) -> dict[str, Any]:
+    """Safely clean up leftover legacy _shared_runtimes/ashen_core or _shared_runtimes/raysynapse dirs."""
+    shared_root = resolve_shared_runtimes_dir(data_dir)
+    removed_paths: list[str] = []
+    lock_key = "ashen_core" if raw_backend == "ashen_core" else "raysynapse_viewer"
+    legacy_lock_paths = {"tmp_dir": validate_safe_path(shared_root / ".tmp" / lock_key)}
+
+    with _install_spawn_lock(legacy_lock_paths):
+        if raw_backend == "ashen_core":
+            candidates = [
+                validate_safe_path(shared_root / "ashen_core"),
+                validate_safe_path(data_dir / "runtime" / "ashen_core"),
+            ]
+            for target in candidates:
+                if not target.exists():
+                    continue
+                safe_t = validate_safe_path(target)
+                if safe_t.name != "ashen_core":
+                    raise Fail("tri.unsafe_path", "Refusing to remove unexpected legacy directory")
+                _assert_legacy_dir_idle(safe_t, "ashen_core")
+                managed_markers = (
+                    safe_t / RECEIPT_FILENAME,
+                    safe_t / STATE_FILENAME,
+                    safe_t / LOG_FILENAME,
+                    safe_t / "entrypoint",
+                )
+                if not any(m.is_file() and not _is_symlink_or_junction(m) for m in managed_markers):
+                    raise Fail(
+                        "runtime.unmanaged",
+                        f"Refusing to remove '{safe_t}' because it lacks a managed install receipt or state file",
+                    )
+                _rmtree_safe(safe_t)
+                removed_paths.append(str(safe_t))
+            if not removed_paths:
+                raise Fail(
+                    "runtime.not_installed",
+                    "No legacy ashen_core directory found on disk; native MIT rocko_renderer is built in.",
+                )
+            store.bump_state(ctx.get("db_path"), "backend_remove", raw_backend)
+            return {
+                "backend": raw_backend,
+                "migrated_from": raw_backend,
+                "removed": True,
+                "removed_paths": removed_paths,
+                "shared_runtime": True,
+                "warning": "Cleaned up legacy ashen_core directory. Rocko 3D Studio now uses built-in MIT rocko_renderer.",
+            }
+
+        # raw_backend in ("raysynapse_viewer", "raysynapse")
+        ray_parent = validate_safe_path(shared_root / "raysynapse")
+        viewer_dir = validate_safe_path(ray_parent / "viewer")
+        if viewer_dir.exists():
+            _assert_legacy_dir_idle(viewer_dir, raw_backend)
+            managed_markers = (
+                viewer_dir / RECEIPT_FILENAME,
+                viewer_dir / STATE_FILENAME,
+                viewer_dir / LOG_FILENAME,
+                viewer_dir / "entrypoint",
+            )
+            if not any(m.is_file() and not _is_symlink_or_junction(m) for m in managed_markers):
+                raise Fail(
+                    "runtime.unmanaged",
+                    f"Refusing to remove '{viewer_dir}' because it lacks a managed install receipt or state file",
+                )
+            _rmtree_safe(viewer_dir)
+            removed_paths.append(str(viewer_dir))
+            # Remove empty parent raysynapse/ ONLY if no sibling directories (e.g. sdk/) remain
+            try:
+                if ray_parent.is_dir() and not any(ray_parent.iterdir()):
+                    ray_parent.rmdir()
+            except OSError:
+                pass
+        elif raw_backend == "raysynapse" and ray_parent.exists():
+            _assert_legacy_dir_idle(ray_parent, raw_backend)
+            managed_markers = (
+                ray_parent / RECEIPT_FILENAME,
+                ray_parent / STATE_FILENAME,
+                ray_parent / LOG_FILENAME,
+            )
+            if not any(m.is_file() and not _is_symlink_or_junction(m) for m in managed_markers):
+                raise Fail(
+                    "runtime.unmanaged",
+                    f"Refusing to remove '{ray_parent}' because it lacks a managed install receipt or state file",
+                )
+            _rmtree_safe(ray_parent)
+            removed_paths.append(str(ray_parent))
+
+    if not removed_paths:
+        raise Fail(
+            "runtime.not_installed",
+            f"No legacy {raw_backend} directory found on disk; native MIT rocko_viewport is built in.",
+        )
+    store.bump_state(ctx.get("db_path"), "backend_remove", raw_backend)
+    return {
+        "backend": raw_backend,
+        "migrated_from": raw_backend,
+        "removed": True,
+        "removed_paths": removed_paths,
+        "shared_runtime": True,
+        "warning": f"Cleaned up legacy {raw_backend} directory. Rocko 3D Studio now uses built-in MIT rocko_viewport.",
+    }
+
+
 def backend_remove(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
     if ctx.get("read_only"):
         raise Fail("tri.read_only", "App is in read-only mode")
-    backend = a.get("backend")
-    meta = get_backend_meta(backend)
+    raw_backend = a.get("backend")
+    canonical, migrated_from = resolve_backend_name(raw_backend)
     data_dir = validate_safe_path(Path(ctx["db_path"]).parent.parent / "data")
-    paths = backend_paths(backend, data_dir)
 
+    # Allow safely cleaning up leftover legacy shared runtime directories on disk
+    if migrated_from is not None:
+        return _remove_legacy_shared_dir(migrated_from, data_dir, ctx)
+
+    meta = INSTALLABLE_BACKENDS[canonical]
+    if meta.get("native"):
+        raise Fail(
+            "runtime.native_builtin",
+            f"Native MIT engine '{canonical}' is built into Rocko 3D Studio and cannot be removed.",
+        )
+
+    paths = backend_paths(canonical, data_dir)
     removed_paths: list[str] = []
     with _install_spawn_lock(paths):
         active_install = _active_install_pid(paths)
         if active_install is not None:
             raise Fail(
                 "runtime.busy",
-                f"Cannot remove {backend} while an installation is active (pid {active_install})",
+                f"Cannot remove {canonical} while an installation is active (pid {active_install})",
             )
         active_run = _active_run_pid(paths)
         if active_run is not None:
             raise Fail(
                 "runtime.busy",
-                f"Cannot remove {backend} while a backend execution job is active (pid {active_run})",
+                f"Cannot remove {canonical} while a backend execution job is active (pid {active_run})",
             )
         if meta["gpu"] and _has_active_gpu_db_job(ctx):
             raise Fail(
                 "runtime.busy",
-                f"Cannot remove {backend} while a GPU generation job is active",
+                f"Cannot remove {canonical} while a GPU generation job is active",
             )
 
-        if backend == "trellis2":
+        if canonical == "trellis2":
             targets = [paths["repo_dir"], paths["venv_dir"], paths["install_root"]]
             existing = [t for t in targets if t.exists()]
             if not existing:
-                raise Fail("runtime.not_installed", f"Backend '{backend}' is not installed")
+                raise Fail("runtime.not_installed", f"Backend '{canonical}' is not installed")
             has_managed_marker = any(
                 m.is_file() and not _is_symlink_or_junction(m)
                 for m in (paths["receipt_path"], paths["state_path"])
@@ -1971,13 +1900,11 @@ def backend_remove(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         else:
             target = paths["install_root"]
             if not target.exists():
-                raise Fail("runtime.not_installed", f"Backend '{backend}' is not installed")
+                raise Fail("runtime.not_installed", f"Backend '{canonical}' is not installed")
             safe_t = validate_safe_path(target)
             expected_parent = validate_safe_path(paths["base_root"])
-            expected_leaf = "viewer" if backend == "raysynapse_viewer" else backend
-            if safe_t.parent != expected_parent or safe_t.name != expected_leaf:
+            if safe_t.parent != expected_parent or safe_t.name != canonical:
                 raise Fail("tri.unsafe_path", "Refusing to remove unexpected runtime directory")
-            # Require at least one managed marker before deleting a shared/local directory
             managed_markers = (
                 safe_t / RECEIPT_FILENAME,
                 safe_t / STATE_FILENAME,
@@ -1992,18 +1919,13 @@ def backend_remove(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
             _rmtree_safe(safe_t)
             removed_paths.append(str(safe_t))
 
-    warning = ""
-    if meta["shared"]:
-        others = [x for x in meta["shared_apps"] if x != "rocko-3d-studio"]
-        if others:
-            warning = f"Removed shared runtime '{backend}'; sibling apps also affected: {', '.join(others)}."
-
+    store.bump_state(ctx.get("db_path"), "backend_remove", canonical)
     return {
-        "backend": backend,
+        "backend": canonical,
         "removed": True,
         "removed_paths": removed_paths,
-        "shared_runtime": bool(meta["shared"]),
-        "warning": warning,
+        "shared_runtime": False,
+        "warning": "",
     }
 
 
@@ -2135,7 +2057,6 @@ def _discover_run_command(
     venv_py = str(receipt.get("venv_python") or paths["venv_python"])
     repo_dir = validate_safe_path(receipt.get("src_dir") or receipt.get("repo_dir") or paths["repo_dir"])
 
-    # Honor explicit verified run_entrypoint in receipt if present
     custom_ep = receipt.get("run_entrypoint")
     if isinstance(custom_ep, str) and custom_ep.strip():
         ep_path = validate_safe_path(custom_ep)
@@ -2148,47 +2069,6 @@ def _discover_run_command(
             cmd.extend(["--prompt", prompt])
         cmd.extend(extra_args)
         return cmd
-
-    if backend == "ashen_core":
-        renderer_script = Path(__file__).resolve().with_name("ashen_renderer.py")
-        if input_abs is not None and input_abs.suffix.lower() in (".obj", ".glb", ".stl"):
-            out_png = out_dir / "render.png"
-            spec_path = out_dir / "render_spec.json"
-            spec_path.write_text(
-                json.dumps(
-                    {
-                        "mesh_path": str(input_abs),
-                        "output_path": str(out_png),
-                        "width": 1280,
-                        "height": 720,
-                        "samples": 1,
-                        "ashen_roots": [str(r) for r in _discover_ashen_python_roots(repo_dir)],
-                    }
-                ),
-                encoding="utf-8",
-            )
-            return [venv_py, str(renderer_script), str(spec_path)]
-        # Otherwise run direct ashen_core / entrypoint script or module smoke check
-        for cand in ("entrypoint.py", "run.py"):
-            p = repo_dir / cand
-            if p.is_file() and not _is_symlink_or_junction(p):
-                cmd = [venv_py, str(p), "--output-dir", str(out_dir)]
-                if prompt:
-                    cmd.extend(["--prompt", prompt])
-                cmd.extend(extra_args)
-                return cmd
-        return [
-            venv_py,
-            "-c",
-            "import json, moderngl, trimesh; "
-            "mod = None\n"
-            "for c in ('ashen_core', 'ashen'):\n"
-            "  try:\n"
-            "    __import__(c); mod = c; break\n"
-            "  except ImportError:\n"
-            "    pass\n"
-            "print(json.dumps({'ashen_module': mod, 'moderngl': getattr(moderngl, '__version__', 'ok')}))",
-        ]
 
     if backend == "trellis2":
         if input_abs is not None:
@@ -2299,7 +2179,7 @@ def _discover_run_command(
 
 def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
     try:
-        if hasattr(os, "killpg"):
+        if os.name != "nt" and hasattr(os, "killpg"):
             os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
         else:
             proc.kill()
@@ -2314,31 +2194,295 @@ def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
         pass
 
 
+def _run_native_rocko_renderer(
+    *,
+    data_dir: Path,
+    paths: dict[str, Path],
+    run_id: str,
+    out_dir: Path,
+    log_path: Path,
+    input_abs: Path | None,
+    extra_args: list[str],
+    timeout_seconds: int,
+    migrated_from: str | None,
+    ctx: dict[str, Any],
+) -> dict[str, Any]:
+    started = time.monotonic()
+    pass_mode = "beauty"
+    turntable_frames = 1
+    for item in extra_args:
+        if item.startswith("--pass-mode="):
+            pass_mode = item.split("=", 1)[1].strip().lower()
+        elif item.startswith("--turntable-frames="):
+            try:
+                turntable_frames = max(1, min(72, int(item.split("=", 1)[1])))
+            except ValueError:
+                raise Fail("tri.invalid", "Invalid --turntable-frames integer")
+
+    out_png = out_dir / "render.png"
+    spec: dict[str, Any] = {
+        "output_path": str(out_png),
+        "width": 1280,
+        "height": 720,
+        "samples": 1,
+        "pass_mode": pass_mode,
+        "turntable_frames": turntable_frames,
+    }
+    if input_abs is not None:
+        if input_abs.suffix.lower() not in (".obj", ".glb", ".gltf", ".stl"):
+            raise Fail("tri.invalid", "rocko_renderer input_path must be .obj, .glb, .gltf, or .stl")
+        spec["mesh_path"] = str(input_abs)
+    else:
+        pts, faces, face_mats = showcase_mesh.build_valkyrie_drone(2)
+        spec["vertices"] = [list(p) for p in pts]
+        spec["faces"] = [list(f) for f in faces]
+        spec["face_materials"] = list(face_mats)
+
+    spec_path = out_dir / "render_spec.json"
+    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+
+    host_py = _resolve_host_python()
+    renderer_script = Path(__file__).resolve().with_name("rocko_renderer.py")
+    env = _build_isolated_env(paths["tmp_dir"], paths["cache_dir"])
+    env["PYTHONNOUSERSITE"] = "1"
+    cmd = [host_py, str(renderer_script), str(spec_path)]
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(out_dir),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=timeout_seconds,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        elapsed = round(time.monotonic() - started, 3)
+        log_path.write_text(f"[TIMEOUT] Exceeded {timeout_seconds}s\n", encoding="utf-8")
+        raise Fail(
+            "runtime.timeout",
+            f"Rocko Native 3D Renderer timed out after {timeout_seconds}s",
+            backend="rocko_renderer",
+            elapsed_seconds=elapsed,
+            log_path=f"data/runs/rocko_renderer/{run_id}/run.log",
+        )
+
+    elapsed = round(time.monotonic() - started, 3)
+    log_path.write_text(
+        f"$ {' '.join(cmd)}\n\n--- STDOUT ---\n{proc.stdout or ''}\n\n--- STDERR ---\n{proc.stderr or ''}\n",
+        encoding="utf-8",
+    )
+    if proc.returncode != 0:
+        raise Fail(
+            "runtime.run_failed",
+            f"Rocko Native 3D Renderer failed (exit {proc.returncode}): {(proc.stderr or proc.stdout or '')[:400]}",
+            backend="rocko_renderer",
+            returncode=proc.returncode,
+            log_path=f"data/runs/rocko_renderer/{run_id}/run.log",
+        )
+
+    app_dir = data_dir.parent
+    artifacts: list[dict[str, Any]] = []
+    for fpath in sorted(out_dir.rglob("*")):
+        if fpath in (log_path, spec_path):
+            continue
+        if fpath.is_file() and not _is_symlink_or_junction(fpath):
+            fsize, fsha = _stream_file_sha256(fpath)
+            artifacts.append(
+                {
+                    "relative_path": fpath.relative_to(app_dir).as_posix(),
+                    "bytes": fsize,
+                    "sha256": fsha,
+                }
+            )
+            if len(artifacts) >= 20:
+                break
+
+    store.bump_state(ctx.get("db_path"), "backend_run", f"rocko_renderer:{run_id}")
+    result: dict[str, Any] = {
+        "backend": "rocko_renderer",
+        "run_id": run_id,
+        "returncode": 0,
+        "output_dir": f"data/runs/rocko_renderer/{run_id}",
+        "log_path": f"data/runs/rocko_renderer/{run_id}/run.log",
+        "artifacts": artifacts,
+        "stdout": (proc.stdout or "")[:MAX_RUN_STDOUT_CHARS],
+        "stderr": (proc.stderr or "")[:MAX_RUN_STDOUT_CHARS],
+        "elapsed_seconds": elapsed,
+        "command": cmd,
+    }
+    if migrated_from:
+        result["migrated_from"] = migrated_from
+    return result
+
+
+def _run_native_rocko_viewport(
+    *,
+    data_dir: Path,
+    paths: dict[str, Path],
+    run_id: str,
+    out_dir: Path,
+    log_path: Path,
+    input_abs: Path | None,
+    timeout_seconds: int,
+    migrated_from: str | None,
+    ctx: dict[str, Any],
+) -> dict[str, Any]:
+    started = time.monotonic()
+    staged_model_name = "model.glb"
+    if input_abs is not None:
+        if input_abs.suffix.lower() not in (".glb", ".gltf"):
+            raise Fail("tri.invalid", "rocko_viewport input_path must be a .glb or .gltf file")
+        staged_model_name = input_abs.name
+        shutil.copy2(input_abs, out_dir / staged_model_name)
+    else:
+        import factory as _factory  # local import avoids circular startup import
+
+        pts, faces, face_mats = showcase_mesh.build_valkyrie_drone(2)
+        (out_dir / staged_model_name).write_bytes(_factory.encode_glb(pts, faces, face_materials=face_mats))
+
+    model_path = out_dir / staged_model_name
+    model_size, model_sha = _stream_file_sha256(model_path)
+    ui_dir = paths["repo_dir"]
+
+    serve_py = (
+        "#!/usr/bin/env python3\n"
+        '"""Zero-dependency loopback HTTP server mounting the native MIT Rocko 3D Viewport (ui/viewport3d.js)."""\n'
+        "import http.server, mimetypes, os, sys, urllib.parse\n"
+        "from pathlib import Path\n\n"
+        "mimetypes.add_type('text/javascript; charset=utf-8', '.mjs')\n"
+        "mimetypes.add_type('text/javascript; charset=utf-8', '.js')\n"
+        "mimetypes.add_type('model/gltf-binary', '.glb')\n"
+        "mimetypes.add_type('model/gltf+json', '.gltf')\n\n"
+        "RUN_DIR = Path(__file__).resolve().parent\n"
+        f"UI_DIR = Path(os.environ.get('ROCKO_VIEWPORT_UI_DIR') or {json.dumps(str(ui_dir))}).resolve()\n\n"
+        "class Handler(http.server.SimpleHTTPRequestHandler):\n"
+        "    def end_headers(self):\n"
+        "        self.send_header('Cache-Control', 'no-store')\n"
+        "        self.send_header('Cross-Origin-Resource-Policy', 'same-origin')\n"
+        "        self.send_header('Referrer-Policy', 'no-referrer')\n"
+        "        self.send_header('X-Content-Type-Options', 'nosniff')\n"
+        "        super().end_headers()\n\n"
+        "    def do_GET(self):\n"
+        "        if urllib.parse.urlsplit(self.path).path == '/favicon.ico':\n"
+        "            self.send_response(204)\n"
+        "            self.end_headers()\n"
+        "            return\n"
+        "        super().do_GET()\n\n"
+        "    def translate_path(self, path):\n"
+        "        clean = urllib.parse.unquote(urllib.parse.urlsplit(path).path).lstrip('/')\n"
+        "        if clean and clean.startswith('model/'):\n"
+        "            cand = (RUN_DIR / clean[len('model/'):]).resolve()\n"
+        "            if cand == RUN_DIR or cand.is_relative_to(RUN_DIR):\n"
+        "                return str(cand)\n"
+        "            return str(RUN_DIR / '__blocked__')\n"
+        "        target = 'index.html' if not clean else clean\n"
+        "        cand = (UI_DIR / target).resolve()\n"
+        "        if cand == UI_DIR or cand.is_relative_to(UI_DIR):\n"
+        "            return str(cand)\n"
+        "        return str(UI_DIR / '__blocked__')\n\n"
+        "if __name__ == '__main__':\n"
+        "    port = int(sys.argv[1]) if len(sys.argv) > 1 else 8080\n"
+        "    handler = lambda *a, **kw: Handler(*a, directory=str(UI_DIR), **kw)\n"
+        "    with http.server.ThreadingHTTPServer(('127.0.0.1', port), handler) as httpd:\n"
+        "        print(f'Serving Rocko Native 3D Viewport at http://127.0.0.1:{httpd.server_address[1]}/ (ui: {UI_DIR})')\n"
+        "        httpd.serve_forever()\n"
+    )
+    serve_path = out_dir / "serve.py"
+    serve_path.write_text(serve_py, encoding="utf-8")
+
+    launch_meta = {
+        "backend": "rocko_viewport",
+        "native": True,
+        "license": "MIT",
+        "version": APP_VERSION,
+        "viewport_ui_dir": str(ui_dir),
+        "viewport_engine": "ui/viewport3d.js (WebGL2 Cook-Torrance GGX PBR + Studio IBL + Canvas2D fallback)",
+        "staged_model": f"data/runs/rocko_viewport/{run_id}/{staged_model_name}",
+        "staged_model_bytes": model_size,
+        "staged_model_sha256": model_sha,
+        "zero_copy_viewer": True,
+        "serve_command": f"python3 {serve_path} 8080",
+        "instructions": (
+            "Rocko Native 3D Viewport renders directly inside the Agent Rocko Canvas pane via ui/viewport3d.js. "
+            f"For standalone loopback serving, run: python3 {serve_path} 8080."
+        ),
+    }
+    if migrated_from:
+        launch_meta["migrated_from"] = migrated_from
+    launch_path = out_dir / "viewer_launch.json"
+    launch_path.write_text(json.dumps(launch_meta, indent=2) + "\n", encoding="utf-8")
+
+    host_py = _resolve_host_python()
+    env = _build_isolated_env(paths["tmp_dir"], paths["cache_dir"])
+    proc = subprocess.run(
+        [host_py, "-m", "py_compile", str(serve_path)],
+        cwd=str(out_dir),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=min(timeout_seconds, 30),
+        check=False,
+    )
+    elapsed = round(time.monotonic() - started, 3)
+    stdout_text = (
+        f"Staged Rocko Native 3D Viewport v{APP_VERSION} (zero-copy ui: {ui_dir}) + "
+        f"{staged_model_name} ({model_size} bytes) at data/runs/rocko_viewport/{run_id}\n"
+        f"Serve: python3 {serve_path} 8080"
+    )
+    stderr_text = (proc.stderr or "")[:MAX_RUN_STDOUT_CHARS]
+    log_path.write_text(f"$ python3 -m py_compile {serve_path}\n{stdout_text}\n{stderr_text}\n", encoding="utf-8")
+    if proc.returncode != 0:
+        raise Fail(
+            "runtime.run_failed",
+            f"Rocko Native 3D Viewport launcher validation failed: {stderr_text[:400]}",
+            backend="rocko_viewport",
+            returncode=proc.returncode,
+            log_path=f"data/runs/rocko_viewport/{run_id}/run.log",
+        )
+    app_dir = data_dir.parent
+    artifacts: list[dict[str, Any]] = []
+    for fpath in (launch_path, serve_path, model_path):
+        if fpath.is_file() and not _is_symlink_or_junction(fpath):
+            fsize, fsha = _stream_file_sha256(fpath)
+            artifacts.append(
+                {
+                    "relative_path": fpath.relative_to(app_dir).as_posix(),
+                    "bytes": fsize,
+                    "sha256": fsha,
+                }
+            )
+    store.bump_state(ctx.get("db_path"), "backend_run", f"rocko_viewport:{run_id}")
+    result: dict[str, Any] = {
+        "backend": "rocko_viewport",
+        "run_id": run_id,
+        "returncode": 0,
+        "output_dir": f"data/runs/rocko_viewport/{run_id}",
+        "log_path": f"data/runs/rocko_viewport/{run_id}/run.log",
+        "artifacts": artifacts,
+        "stdout": stdout_text[:MAX_RUN_STDOUT_CHARS],
+        "stderr": stderr_text,
+        "elapsed_seconds": elapsed,
+        "command": ["python3", str(serve_path), "8080"],
+    }
+    if migrated_from:
+        result["migrated_from"] = migrated_from
+    return result
+
+
 def backend_run(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
     if ctx.get("read_only"):
         raise Fail("tri.read_only", "App is in read-only mode")
-    backend = a.get("backend")
-    meta = get_backend_meta(backend)
+    raw_backend = a.get("backend")
+    canonical, migrated_from = resolve_backend_name(raw_backend)
+    meta = INSTALLABLE_BACKENDS[canonical]
     data_dir = validate_safe_path(Path(ctx["db_path"]).parent.parent / "data")
-    paths = backend_paths(backend, data_dir)
-
-    receipt, _ = read_verified_receipt(backend, data_dir)
-    if receipt is None:
-        raise Fail(
-            "runtime.not_installed",
-            f"Backend '{backend}' is not installed. Run backend_install(backend='{backend}', accept_license=True) first.",
-        )
-    if _active_install_pid(paths) is not None:
-        raise Fail("runtime.busy", f"Backend '{backend}' is currently installing; wait until ready")
-    active_run = _active_run_pid(paths)
-    if active_run is not None:
-        raise Fail("runtime.busy", f"Backend '{backend}' already has an active run job (pid {active_run})")
-    if meta["gpu"] and not ctx.get("gpu_lease_id"):
-        raise Fail(
-            "tri.gpu_lease_required",
-            f"Running GPU backend '{backend}' requires an active gpu_lease_id",
-            backend=backend,
-        )
+    paths = backend_paths(canonical, data_dir)
 
     input_rel = a.get("input_path")
     input_abs = _validate_run_input_path(input_rel, data_dir) if input_rel else None
@@ -2358,150 +2502,61 @@ def backend_run(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
     else:
         run_id = f"run_{uuid.uuid4().hex[:12]}"
 
-    out_dir = validate_safe_path(data_dir / "runs" / backend / run_id)
+    if meta.get("native"):
+        out_dir = validate_safe_path(data_dir / "runs" / canonical / run_id)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        log_path = out_dir / "run.log"
+        prune_stale_tmp(paths["tmp_dir"])
+        if canonical == "rocko_renderer":
+            return _run_native_rocko_renderer(
+                data_dir=data_dir,
+                paths=paths,
+                run_id=run_id,
+                out_dir=out_dir,
+                log_path=log_path,
+                input_abs=input_abs,
+                extra_args=extra_args,
+                timeout_seconds=timeout_seconds,
+                migrated_from=migrated_from,
+                ctx=ctx,
+            )
+        return _run_native_rocko_viewport(
+            data_dir=data_dir,
+            paths=paths,
+            run_id=run_id,
+            out_dir=out_dir,
+            log_path=log_path,
+            input_abs=input_abs,
+            timeout_seconds=timeout_seconds,
+            migrated_from=migrated_from,
+            ctx=ctx,
+        )
+
+    receipt, _ = read_verified_receipt(canonical, data_dir)
+    if receipt is None:
+        raise Fail(
+            "runtime.not_installed",
+            f"Backend '{canonical}' is not installed. Run backend_install(backend='{canonical}', accept_license=True) first.",
+        )
+    if _active_install_pid(paths) is not None:
+        raise Fail("runtime.busy", f"Backend '{canonical}' is currently installing; wait until ready")
+    active_run = _active_run_pid(paths)
+    if active_run is not None:
+        raise Fail("runtime.busy", f"Backend '{canonical}' already has an active run job (pid {active_run})")
+    if meta["gpu"] and not ctx.get("gpu_lease_id"):
+        raise Fail(
+            "tri.gpu_lease_required",
+            f"Running GPU backend '{canonical}' requires an active gpu_lease_id",
+            backend=canonical,
+        )
+
+    out_dir = validate_safe_path(data_dir / "runs" / canonical / run_id)
     out_dir.mkdir(parents=True, exist_ok=True)
     log_path = out_dir / "run.log"
     repo_dir = validate_safe_path(receipt.get("src_dir") or receipt.get("repo_dir") or paths["repo_dir"])
 
-    if backend == "raysynapse_viewer":
-        started = time.monotonic()
-        # Zero-bloat design: stage ONLY the model GLB + lightweight serve.py + launch receipt per run;
-        # serve static viewer assets (index.html, viewer.wasm, viewer.data, etc.) directly from shared repo_dir!
-        staged_model_name = "model.glb"
-        if input_abs is not None:
-            if input_abs.suffix.lower() not in (".glb", ".gltf"):
-                raise Fail("tri.invalid", "RaySynapse viewer input_path must be a .glb or .gltf file")
-            staged_model_name = input_abs.name
-            shutil.copy2(input_abs, out_dir / staged_model_name)
-        else:
-            import factory as _factory  # local import avoids circular startup import
-            pts, faces, face_mats = showcase_mesh.build_valkyrie_drone(2)
-            (out_dir / staged_model_name).write_bytes(_factory.encode_glb(pts, faces, face_materials=face_mats))
-
-        model_path = out_dir / staged_model_name
-        model_size, model_sha = _stream_file_sha256(model_path)
-
-        serve_py = (
-            "#!/usr/bin/env python3\n"
-            "\"\"\"Zero-dependency loopback HTTP server mounting the shared RaySynapse WebGPU Viewer without duplicating bytes.\"\"\"\n"
-            "import http.server, mimetypes, os, sys, urllib.parse\n"
-            "from pathlib import Path\n\n"
-            "mimetypes.add_type('text/javascript; charset=utf-8', '.mjs')\n"
-            "mimetypes.add_type('text/javascript; charset=utf-8', '.js')\n"
-            "mimetypes.add_type('application/wasm', '.wasm')\n"
-            "mimetypes.add_type('model/gltf-binary', '.glb')\n\n"
-            "RUN_DIR = Path(__file__).resolve().parent\n"
-            f"VIEWER_DIR = Path(os.environ.get('RAYSYNAPSE_VIEWER_DIR') or {json.dumps(str(repo_dir))}).resolve()\n\n"
-            "class Handler(http.server.SimpleHTTPRequestHandler):\n"
-            "    def end_headers(self):\n"
-            "        self.send_header('Cache-Control', 'no-store')\n"
-            "        self.send_header('Cross-Origin-Resource-Policy', 'same-origin')\n"
-            "        self.send_header('Referrer-Policy', 'no-referrer')\n"
-            "        self.send_header('X-Content-Type-Options', 'nosniff')\n"
-            "        super().end_headers()\n\n"
-            "    def do_GET(self):\n"
-            "        if urllib.parse.urlsplit(self.path).path == '/favicon.ico':\n"
-            "            self.send_response(204)\n"
-            "            self.end_headers()\n"
-            "            return\n"
-            "        super().do_GET()\n\n"
-            "    def translate_path(self, path):\n"
-            "        clean = urllib.parse.unquote(urllib.parse.urlsplit(path).path).lstrip('/')\n"
-            "        if clean and clean.startswith('model/'):\n"
-            "            cand = (RUN_DIR / clean[len('model/'):]).resolve()\n"
-            "            if cand == RUN_DIR or cand.is_relative_to(RUN_DIR):\n"
-            "                return str(cand)\n"
-            "            return str(RUN_DIR / '__blocked__')\n"
-            "        target = 'index.html' if not clean else clean\n"
-            "        cand = (VIEWER_DIR / target).resolve()\n"
-            "        if cand == VIEWER_DIR or cand.is_relative_to(VIEWER_DIR):\n"
-            "            return str(cand)\n"
-            "        return str(VIEWER_DIR / '__blocked__')\n\n"
-            "if __name__ == '__main__':\n"
-            "    port = int(sys.argv[1]) if len(sys.argv) > 1 else 8080\n"
-            "    handler = lambda *a, **kw: Handler(*a, directory=str(VIEWER_DIR), **kw)\n"
-            "    with http.server.ThreadingHTTPServer(('127.0.0.1', port), handler) as httpd:\n"
-            "        print(f'Serving RaySynapse WebGPU Viewer at http://127.0.0.1:{httpd.server_address[1]}/ (shared: {VIEWER_DIR})')\n"
-            "        httpd.serve_forever()\n"
-        )
-        serve_path = out_dir / "serve.py"
-        serve_path.write_text(serve_py, encoding="utf-8")
-
-        launch_meta = {
-            "backend": "raysynapse_viewer",
-            "version": str(receipt.get("version") or ""),
-            "shared_viewer_dir": str(repo_dir),
-            "staged_model": f"data/runs/raysynapse_viewer/{run_id}/{staged_model_name}",
-            "staged_model_bytes": model_size,
-            "staged_model_sha256": model_sha,
-            "zero_copy_viewer": True,
-            "serve_command": f"python3 {serve_path} 8080",
-            "instructions": (
-                "Start the loopback server with python3 serve.py 8080 (serves viewer assets directly from shared runtime "
-                "with zero per-run duplication), open http://127.0.0.1:8080/ in a WebGPU browser, and drop "
-                f"{staged_model_name} into the viewer window."
-            ),
-        }
-        launch_path = out_dir / "viewer_launch.json"
-        launch_path.write_text(json.dumps(launch_meta, indent=2) + "\n", encoding="utf-8")
-
-        host_py = _resolve_host_python()
-        env = _build_isolated_env(paths["tmp_dir"], paths["cache_dir"])
-        proc = subprocess.run(
-            [host_py, "-m", "py_compile", str(serve_path)],
-            cwd=str(out_dir),
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=min(timeout_seconds, 30),
-            check=False,
-        )
-        elapsed = round(time.monotonic() - started, 3)
-        stdout_text = (
-            f"Staged RaySynapse WebGPU Viewer v{receipt.get('version') or ''} launcher (zero-copy shared: {repo_dir}) + "
-            f"{staged_model_name} ({model_size} bytes) at data/runs/raysynapse_viewer/{run_id}\n"
-            f"Serve: python3 {serve_path} 8080"
-        )
-        stderr_text = (proc.stderr or "")[:MAX_RUN_STDOUT_CHARS]
-        log_path.write_text(f"$ python3 -m py_compile {serve_path}\n{stdout_text}\n{stderr_text}\n", encoding="utf-8")
-        if proc.returncode != 0:
-            raise Fail(
-                "runtime.run_failed",
-                f"RaySynapse viewer launcher validation failed: {stderr_text[:400]}",
-                backend=backend,
-                returncode=proc.returncode,
-                log_path=f"data/runs/{backend}/{run_id}/run.log",
-            )
-        app_dir = data_dir.parent
-        priority_paths = [launch_path, serve_path, model_path]
-        artifacts: list[dict[str, Any]] = []
-        for fpath in priority_paths:
-            if fpath.is_file() and not _is_symlink_or_junction(fpath):
-                fsize, fsha = _stream_file_sha256(fpath)
-                artifacts.append(
-                    {
-                        "relative_path": fpath.relative_to(app_dir).as_posix(),
-                        "bytes": fsize,
-                        "sha256": fsha,
-                    }
-                )
-        return {
-            "backend": backend,
-            "run_id": run_id,
-            "returncode": 0,
-            "output_dir": f"data/runs/{backend}/{run_id}",
-            "log_path": f"data/runs/{backend}/{run_id}/run.log",
-            "artifacts": artifacts,
-            "stdout": stdout_text[:MAX_RUN_STDOUT_CHARS],
-            "stderr": stderr_text,
-            "elapsed_seconds": elapsed,
-            "command": ["python3", str(serve_path), "8080"],
-        }
-
     cmd = _discover_run_command(
-        backend,
+        canonical,
         receipt,
         paths,
         input_abs=input_abs,
@@ -2510,8 +2565,7 @@ def backend_run(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         extra_args=extra_args,
     )
 
-    py_roots = _discover_ashen_python_roots(repo_dir) if backend == "ashen_core" else [repo_dir]
-    env = _build_isolated_env(paths["tmp_dir"], paths["cache_dir"], extra_pythonpath=py_roots)
+    env = _build_isolated_env(paths["tmp_dir"], paths["cache_dir"], extra_pythonpath=[repo_dir])
     env["PYTHONNOUSERSITE"] = "1"
     env["HF_HUB_OFFLINE"] = "1"
     env["TRANSFORMERS_OFFLINE"] = "1"
@@ -2540,7 +2594,7 @@ def backend_run(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
     _atomic_write_json(
         run_lock_file,
         {
-            "backend": backend,
+            "backend": canonical,
             "pid": proc.pid,
             "run_id": run_id,
             "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -2556,9 +2610,9 @@ def backend_run(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
             raise Fail(
                 "runtime.timeout",
                 f"{meta['display_name']} timed out after {timeout_seconds}s",
-                backend=backend,
+                backend=canonical,
                 elapsed_seconds=elapsed,
-                log_path=f"data/runs/{backend}/{run_id}/run.log",
+                log_path=f"data/runs/{canonical}/{run_id}/run.log",
             )
     finally:
         for stream in (proc.stdout, proc.stderr):
@@ -2575,14 +2629,14 @@ def backend_run(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
 
     out_trunc = (stdout or "")[:MAX_RUN_STDOUT_CHARS]
     err_trunc = (stderr or "")[:MAX_RUN_STDOUT_CHARS]
-    rel_log = f"data/runs/{backend}/{run_id}/run.log"
-    rel_out_dir = f"data/runs/{backend}/{run_id}"
+    rel_log = f"data/runs/{canonical}/{run_id}/run.log"
+    rel_out_dir = f"data/runs/{canonical}/{run_id}"
 
     if proc.returncode != 0:
         raise Fail(
             "runtime.run_failed",
             f"{meta['display_name']} exited with code {proc.returncode}: {(err_trunc or out_trunc)[:400]}",
-            backend=backend,
+            backend=canonical,
             returncode=proc.returncode,
             log_path=rel_log,
         )
@@ -2604,8 +2658,9 @@ def backend_run(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
             if len(artifacts) >= 20:
                 break
 
+    store.bump_state(ctx.get("db_path"), "backend_run", f"{canonical}:{run_id}")
     return {
-        "backend": backend,
+        "backend": canonical,
         "run_id": run_id,
         "returncode": 0,
         "output_dir": rel_out_dir,

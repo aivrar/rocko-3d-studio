@@ -34,8 +34,8 @@ PACKS = {
     "gsplat": ("Apache-2.0", "Gaussian training"),
     "supersplat": ("MIT", "Splat viewing and editing"),
     "model_viewer": ("Apache-2.0", "GLB preview"),
-    "ashen_core": ("Apache-2.0", "Lightweight Python 3.14 ModernGL offscreen 3D renderer with trimesh mesh bridge (nkieswetter/ashen-engine, Copyright 2026 Nick — preserve NOTICE)"),
-    "raysynapse_viewer": ("MIT", "Prebuilt ~2.4 MB WebGPU GLB/glTF Model Viewer with 4 studio quality presets (georgevibing/raysynapse)"),
+    "rocko_renderer": ("MIT", "Native MIT offscreen PBR/ModernGL + Z-buffered software 3D renderer (beauty, clay, wireframe, normal, depth, turntable)"),
+    "rocko_viewport": ("MIT", "Native MIT offline WebGL2 Cook-Torrance GGX PBR + Studio IBL 3D viewport with Canvas2D fallback"),
     "mcp_for_blender": ("GPL-3.0 (v2.4+) / MIT (<=v2.3.4)", "User-installed external Blender MCP & CC0 Poly Haven asset bridge (ahujasid/mcp-for-blender)"),
     "meshlab": ("GPL-3.0", "User-installed external MeshLab remeshing and filtering CLI (cnr-isti-vclab/meshlab)"),
     "hunyuan3d2": ("Tencent Community (regional opt-in; excludes EU/UK/KR)", "Opt-in high-resolution image/text-to-3D GPU backend (Tencent-Hunyuan/Hunyuan3D-2)"),
@@ -45,8 +45,6 @@ PACKS = {
 
 TENCENT_NOTICE = "External regional opt-in. The license excludes the EU, UK, and KR. Check eligibility before use."
 OPT_IN_NOTICES = {
-    "ashen_core": "Use a user-installed Ashen runtime and preserve the upstream NOTICE.",
-    "raysynapse_viewer": "Use the 1-click user-installed RaySynapse WebGPU viewer (MIT) and preserve upstream NOTICES.md.",
     "mcp_for_blender": "Use a user-installed Blender MCP and check the license for its installed version.",
     "meshlab": "Use a user-installed external MeshLab under GPL-3.0.",
     "hunyuan3d2": TENCENT_NOTICE,
@@ -93,7 +91,9 @@ def local_file_stat(path, folders):
 def probe(data, name):
     license_id, role = PACKS[name]
     notice = OPT_IN_NOTICES.get(name)
-    if name == "trellis2":
+    if name in ("rocko_renderer", "rocko_viewport"):
+        missing = []
+    elif name == "trellis2":
         missing = runner.missing(data)
     elif name in runtimes.INSTALLABLE_BACKENDS and runtimes.probe_managed_ready_lstat_only(name, data):
         missing = []
@@ -372,6 +372,8 @@ def procedural_3d_generate(a, ctx):
         with closing(store.connect(ctx["db_path"], False)) as c:
             store.write(c, "procedural", lambda x: store.set_status(x, aid, "ready", glb_sha))
         out_result.update(asset_id=aid, asset_relative_path=f"data/assets/{aid}/model.glb", asset_sha256=glb_sha)
+    else:
+        store.bump_state(ctx.get("db_path"), "procedural", path.name)
     return out_result
 
 
@@ -412,22 +414,49 @@ def render_vector(value, label):
 
 
 def ashen_render_plan(a, ctx):
-    require(a.keys() <= {"relative_path", "shape", "size", "camera", "light", "width", "height"},
+    """Plan an offline native MIT Rocko 3D render without executing the renderer (legacy tool name preserved)."""
+    require(a.keys() <= {"relative_path", "shape", "size", "camera", "light", "width", "height", "pass_mode", "turntable_frames"},
             "Unknown render option")
     require(("relative_path" in a) != ("shape" in a), "Provide exactly one of relative_path or shape")
     if "shape" in a:
-        shape = choice(a, "shape", ("cube", "pyramid"))
+        shape = choice(a, "shape", ("cube", "pyramid", "valkyrie_drone"))
         size = limit(a, "size", 1, 1000)
         vertices, faces = primitive(shape, size)
-        mesh = dict(shape=shape, size=size, vertices=list(map(list, vertices)), faces=list(map(list, faces)))
-        prepare = "Use the source vertices and zero-based triangle faces from the procedural primitive."
+        verts_list = list(map(list, vertices))
+        faces_list = list(map(list, faces))
+        inline_bytes = len(
+            json.dumps({"vertices": verts_list, "faces": faces_list}, separators=(",", ":")).encode("utf-8")
+        )
+        if shape != "valkyrie_drone" and inline_bytes <= 8192:
+            mesh = dict(
+                shape=shape,
+                size=size,
+                vertices=verts_list,
+                faces=faces_list,
+                vertex_count=len(verts_list),
+                face_count=len(faces_list),
+                inline_geometry_omitted=False,
+            )
+            prepare = "Use the source vertices and zero-based triangle faces from the procedural primitive."
+        else:
+            mesh = dict(
+                shape=shape,
+                size=size,
+                vertex_count=len(verts_list),
+                face_count=len(faces_list),
+                inline_geometry_omitted=True,
+            )
+            prepare = (
+                f"Inline geometry omitted for large procedural shape '{shape}' ({len(verts_list)} verts, "
+                f"{len(faces_list)} faces) to stay within stdout budget; call rocko_render_execute(shape='{shape}') "
+                "or procedural_3d_generate + mesh_preview to render or stream geometry."
+            )
     else:
         require("size" not in a, "size is only supported for procedural shapes")
-        path = source(a, ctx, (".obj", ".glb", ".stl"), allow_generated=True)
+        path = source(a, ctx, (".obj", ".glb", ".gltf", ".stl"), allow_generated=True)
         mesh = dict(relative_path=a["relative_path"], format=path.suffix.lower()[1:])
-        prepare = ("Load the local mesh with trimesh in a trusted offline environment with external "
-                   "resource resolution disabled. Bake scene transforms and triangulate. Use the resulting "
-                   "mesh.vertices and zero-based mesh.faces as vertices and faces.")
+        prepare = ("Load the local mesh with the built-in pure-Python parser (or trimesh with external "
+                   "resource resolution disabled). Normalize bounds and triangulate into vertices and faces.")
 
     camera = render_options(a, "camera", dict(position=[3, 2, 3], target=[0, 0, 0], fov_degrees=45))
     for key in ("position", "target"):
@@ -440,15 +469,18 @@ def ashen_render_plan(a, ctx):
     light["intensity"] = render_number(light["intensity"], "light.intensity", 0, 10)
     width = limit(a, "width", 512, 4096)
     height = limit(a, "height", 512, 4096)
-    backend = probe(data_root(ctx), "ashen_core")
+    pass_mode = choice(a, "pass_mode", ("beauty", "clay", "wireframe", "normal", "depth"))
+    turntable_frames = limit(a, "turntable_frames", 1, 72)
+    backend = probe(data_root(ctx), "rocko_renderer")
     return dict(
         source=mesh, camera=camera, light=light, width=width, height=height,
+        pass_mode=pass_mode, turntable_frames=turntable_frames,
         backend=backend, ready=backend["ready"],
-        bridge=dict(call="ashen_core.geometry.triangles(vertices, faces)", steps=[prepare]),
+        bridge=dict(call="rocko_renderer.render_scene(vertices, faces)", steps=[prepare]),
         plan=[
             "Center the camera coordinates on the mesh bounds and scale them by the mesh bounding radius.",
             "Use +Y as camera up, or +Z for a vertical view. Normalize the directional light vector.",
-            "Use the triangle geometry and these settings for an offscreen frame in the user-installed Ashen runtime.",
+            f"Render {pass_mode} pass ({turntable_frames} frame(s)) using the built-in MIT rocko_renderer engine.",
         ],
     )
 
@@ -459,28 +491,27 @@ def _png_dimensions(raw: bytes):
     return struct.unpack_from(">II", raw, 16)
 
 
-def ashen_render_execute(a, ctx):
+def rocko_render_execute(a, ctx, *, migrated_from=None):
+    """Render a local mesh or procedural shape to PNG (and optional turntable) via built-in MIT rocko_renderer."""
     if ctx.get("read_only"):
         raise Fail("tri.read_only", "App is in read-only mode")
     allowed_keys = {
         "relative_path", "shape", "size", "width", "height",
-        "samples", "camera", "light", "output_name", "timeout_seconds",
+        "samples", "pass_mode", "turntable_frames", "turntable_video",
+        "camera", "light", "output_name", "timeout_seconds",
     }
     require(a.keys() <= allowed_keys, "Unknown render option")
     require(("relative_path" in a) != ("shape" in a), "Provide exactly one of relative_path or shape")
 
     data = runtimes.validate_safe_path(data_root(ctx))
-    receipt, _ = runtimes.read_verified_receipt("ashen_core", data)
-    if receipt is None:
-        raise Fail(
-            "runtime.not_installed",
-            "Ashen Core is not installed. Run backend_install(backend='ashen_core', accept_license=True) first.",
-        )
-
     width = limit(a, "width", 1280, 4096)
     height = limit(a, "height", 720, 4096)
     require(width >= 64 and height >= 64, "width and height must be at least 64 pixels")
     samples = limit(a, "samples", 1, 16)
+    pass_mode = choice(a, "pass_mode", ("beauty", "clay", "wireframe", "normal", "depth"))
+    turntable_frames = limit(a, "turntable_frames", 1, 72)
+    turntable_video = a.get("turntable_video", False)
+    require(isinstance(turntable_video, bool), "turntable_video must be a boolean")
     timeout_seconds = limit(a, "timeout_seconds", 120, 300)
     require(timeout_seconds >= 5, "timeout_seconds must be 5..300")
 
@@ -502,7 +533,7 @@ def ashen_render_execute(a, ctx):
         stem = out_name.strip()
         filename = stem if stem.lower().endswith(".png") else stem + ".png"
     else:
-        filename = f"ashen_{uuid.uuid4().hex[:12]}.png"
+        filename = f"rocko_{uuid.uuid4().hex[:12]}.png"
 
     renders_dir = runtimes.validate_safe_path(data / "renders")
     require(renders_dir.parent == data, "Unsafe renders directory")
@@ -510,18 +541,17 @@ def ashen_render_execute(a, ctx):
     out_png = runtimes.validate_safe_path(renders_dir / filename)
     require(out_png.parent == renders_dir, "Unsafe render output path")
 
-    paths = runtimes.backend_paths("ashen_core", data)
-    repo_dir = runtimes.validate_safe_path(receipt.get("src_dir") or receipt.get("repo_dir") or paths["repo_dir"])
-    ashen_roots = runtimes._discover_ashen_python_roots(repo_dir)
-
+    paths = runtimes.backend_paths("rocko_renderer", data)
     spec = {
         "output_path": str(out_png),
         "width": width,
         "height": height,
         "samples": samples,
+        "pass_mode": pass_mode,
+        "turntable_frames": turntable_frames,
+        "turntable_video": turntable_video,
         "camera": camera,
         "light": light,
-        "ashen_roots": [str(r) for r in ashen_roots],
     }
 
     if "shape" in a:
@@ -535,23 +565,24 @@ def ashen_render_execute(a, ctx):
         source_info = {"shape": shape, "size": size}
     else:
         require("size" not in a, "size is only supported for procedural shapes")
-        mesh_path = source(a, ctx, (".obj", ".glb", ".stl"), allow_generated=True)
+        mesh_path = source(a, ctx, (".obj", ".glb", ".gltf", ".stl"), allow_generated=True)
         spec["mesh_path"] = str(runtimes.validate_safe_path(mesh_path))
         source_info = {"relative_path": a["relative_path"], "format": mesh_path.suffix.lower()[1:]}
 
     paths["tmp_dir"].mkdir(parents=True, exist_ok=True)
-    spec_path = runtimes.validate_safe_path(paths["tmp_dir"] / f"ashen_spec_{uuid.uuid4().hex[:10]}.json")
+    runtimes.prune_stale_tmp(paths["tmp_dir"])
+    spec_path = runtimes.validate_safe_path(paths["tmp_dir"] / f"rocko_spec_{uuid.uuid4().hex[:10]}.json")
     spec_path.write_text(json.dumps(spec), encoding="utf-8")
 
-    venv_py = str(receipt.get("venv_python") or paths["venv_python"])
-    renderer_script = Path(__file__).resolve().with_name("ashen_renderer.py")
-    env = runtimes._build_isolated_env(paths["tmp_dir"], paths["cache_dir"], extra_pythonpath=ashen_roots)
+    host_py = runtimes._resolve_host_python()
+    renderer_script = Path(__file__).resolve().with_name("rocko_renderer.py")
+    env = runtimes._build_isolated_env(paths["tmp_dir"], paths["cache_dir"])
     env["PYTHONNOUSERSITE"] = "1"
 
     started = time.monotonic()
     try:
         proc = subprocess.run(
-            [venv_py, str(renderer_script), str(spec_path)],
+            [host_py, str(renderer_script), str(spec_path)],
             cwd=str(renders_dir),
             env=env,
             stdin=subprocess.DEVNULL,
@@ -562,15 +593,15 @@ def ashen_render_execute(a, ctx):
             check=False,
         )
     except subprocess.TimeoutExpired:
-        raise Fail("runtime.timeout", f"Ashen render timed out after {timeout_seconds}s")
+        raise Fail("runtime.timeout", f"Rocko 3D render timed out after {timeout_seconds}s")
     except OSError as exc:
-        raise Fail("runtime.render_failed", f"Failed to start Ashen renderer: {exc}")
+        raise Fail("runtime.render_failed", f"Failed to start Rocko 3D renderer: {exc}")
     finally:
         spec_path.unlink(missing_ok=True)
 
     if proc.returncode != 0:
         err_detail = (proc.stderr or proc.stdout or "").strip()[:500]
-        raise Fail("runtime.render_failed", f"Ashen render failed (exit {proc.returncode}): {err_detail}")
+        raise Fail("runtime.render_failed", f"Rocko 3D render failed (exit {proc.returncode}): {err_detail}")
 
     meta_out = None
     for line in reversed((proc.stdout or "").splitlines()):
@@ -582,11 +613,12 @@ def ashen_render_execute(a, ctx):
             except ValueError:
                 pass
     if not isinstance(meta_out, dict):
-        raise Fail("runtime.render_failed", "Ashen renderer did not emit a valid JSON result")
+        raise Fail("runtime.render_failed", "Rocko 3D renderer did not emit a valid JSON result")
     if not out_png.is_file():
-        raise Fail("runtime.render_failed", "Ashen renderer did not write the output PNG")
+        raise Fail("runtime.render_failed", "Rocko 3D renderer did not write the output PNG")
 
     raw_png = out_png.read_bytes()
+    runtimes.evict_page_cache(out_png)
     dims = _png_dimensions(raw_png)
     if dims is None:
         raise Fail("runtime.render_failed", "Rendered file is not a valid PNG image")
@@ -597,22 +629,50 @@ def ashen_render_execute(a, ctx):
     if len(logs_text) > 4000:
         logs_text = logs_text[:3985] + "\n...[truncated]"
 
-    return {
+    app_dir = data.parent
+    rel_frames = []
+    for fp in meta_out.get("frame_paths") or []:
+        try:
+            rel_frames.append(Path(fp).relative_to(app_dir).as_posix())
+        except ValueError:
+            pass
+    vid_rel = ""
+    raw_vid = str(meta_out.get("turntable_video_path") or "")
+    if raw_vid:
+        try:
+            vid_rel = Path(raw_vid).relative_to(app_dir).as_posix()
+        except ValueError:
+            vid_rel = ""
+
+    store.bump_state(ctx.get("db_path"), "render", out_png.name)
+    out = {
         "relative_path": f"data/renders/{out_png.name}",
         "bytes": len(raw_png),
         "sha256": hashlib.sha256(raw_png).hexdigest(),
         "width": int(actual_w),
         "height": int(actual_h),
         "samples": samples,
-        "renderer_used": str(meta_out.get("renderer_used") or "unknown"),
+        "pass_mode": str(meta_out.get("pass_mode") or pass_mode),
+        "turntable_frames": int(meta_out.get("turntable_frames") or turntable_frames),
+        "frame_paths": rel_frames,
+        "turntable_video_path": vid_rel,
+        "renderer_used": str(meta_out.get("renderer_used") or "rocko_renderer.software_stdlib"),
         "fallback_used": bool(meta_out.get("fallback_used", False)),
-        "ashen_module": str(meta_out.get("ashen_module") or ""),
+        "ashen_module": "rocko_renderer",
         "vertex_count": int(meta_out.get("vertex_count") or 0),
         "triangle_count": int(meta_out.get("triangle_count") or 0),
         "elapsed_seconds": round(float(meta_out.get("elapsed_seconds") or (time.monotonic() - started)), 3),
         "logs": logs_text,
         "source": source_info,
     }
+    if migrated_from:
+        out["migrated_from"] = migrated_from
+    return out
+
+
+def ashen_render_execute(a, ctx):
+    """Backwards-compatible alias routing legacy ashen_render_execute calls to native MIT rocko_renderer."""
+    return rocko_render_execute(a, ctx, migrated_from="ashen_core")
 
 
 def vector(fields):

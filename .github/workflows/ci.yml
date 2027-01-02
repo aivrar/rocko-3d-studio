@@ -16,7 +16,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - name: Install test dependencies
-        run: python -m pip install --upgrade pytest pillow PyYAML==6.0.3
+        run: python -m pip install --upgrade pytest pillow ruff
+      - name: Lint with ruff
+        run: ruff check src tests
       - name: Run pytest suite
         run: python -m pytest -q
+      - name: Run Node UI contract tests
+        run: node --test tests/ui.test.mjs

@@ -371,6 +371,7 @@ def _analyze_stl(path: Path, size: int) -> dict[str, Any]:
                     nz = ux * vy - uy * vx
                     if (nx * nx + ny * ny + nz * nz) <= 1e-24:
                         deg += 1
+            runtimes.evict_page_cache(fh)
         ext = (max_x - min_x, max_y - min_y, max_z - min_z)
         return {
             "format": "stl_binary",
@@ -1031,12 +1032,18 @@ def _analyze_gltf_doc(doc: dict[str, Any], fmt_name: str, glb_bin: bytes | None)
         if use_exact_verts and mi in decoded_mesh_verts:
             for pt in decoded_mesh_verts[mi]:
                 wx, wy, wz = _mat4_transform_point(world, pt)
-                if wx < world_min[0]: world_min[0] = wx
-                if wy < world_min[1]: world_min[1] = wy
-                if wz < world_min[2]: world_min[2] = wz
-                if wx > world_max[0]: world_max[0] = wx
-                if wy > world_max[1]: world_max[1] = wy
-                if wz > world_max[2]: world_max[2] = wz
+                if wx < world_min[0]:
+                    world_min[0] = wx
+                if wy < world_min[1]:
+                    world_min[1] = wy
+                if wz < world_min[2]:
+                    world_min[2] = wz
+                if wx > world_max[0]:
+                    world_max[0] = wx
+                if wy > world_max[1]:
+                    world_max[1] = wy
+                if wz > world_max[2]:
+                    world_max[2] = wz
                 has_world_bounds = True
         else:
             lbounds = decoded_mesh_local_bounds.get(mi)
@@ -1048,12 +1055,18 @@ def _analyze_gltf_doc(doc: dict[str, Any], fmt_name: str, glb_bin: bytes | None)
                     for ly in (lo[1], hi[1]):
                         for lz in (lo[2], hi[2]):
                             wx, wy, wz = _mat4_transform_point(world, (lx, ly, lz))
-                            if wx < world_min[0]: world_min[0] = wx
-                            if wy < world_min[1]: world_min[1] = wy
-                            if wz < world_min[2]: world_min[2] = wz
-                            if wx > world_max[0]: world_max[0] = wx
-                            if wy > world_max[1]: world_max[1] = wy
-                            if wz > world_max[2]: world_max[2] = wz
+                            if wx < world_min[0]:
+                                world_min[0] = wx
+                            if wy < world_min[1]:
+                                world_min[1] = wy
+                            if wz < world_min[2]:
+                                world_min[2] = wz
+                            if wx > world_max[0]:
+                                world_max[0] = wx
+                            if wy > world_max[1]:
+                                world_max[1] = wy
+                            if wz > world_max[2]:
+                                world_max[2] = wz
                             has_world_bounds = True
 
     if has_world_bounds:
