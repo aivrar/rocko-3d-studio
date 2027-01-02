@@ -68,6 +68,14 @@ def _sha(path):
     with open(path, "rb") as f:
         for b in iter(lambda: f.read(1 << 20), b""):
             h.update(b)
+        fadvise = getattr(os, "posix_fadvise", None)
+        dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+        if fadvise is not None and dontneed is not None:
+            try:
+                if os.fstat(f.fileno()).st_size >= (4 << 20):
+                    fadvise(f.fileno(), 0, 0, dontneed)
+            except (OSError, ValueError):
+                pass
     return h.hexdigest()
 
 

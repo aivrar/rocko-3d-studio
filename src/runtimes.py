@@ -751,6 +751,22 @@ def _rmtree_safe(path: Path) -> None:
     shutil.rmtree(path, onexc=_handle_ro) if sys.version_info >= (3, 12) else shutil.rmtree(path, onerror=_handle_ro)
 
 
+_CACHE_RELEASE_MIN_BYTES = 4 << 20
+
+
+def _release_file_cache(handle) -> None:
+    fadvise = getattr(os, "posix_fadvise", None)
+    dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+    if fadvise is None or dontneed is None:
+        return
+    try:
+        fd = handle.fileno()
+        if os.fstat(fd).st_size >= _CACHE_RELEASE_MIN_BYTES:
+            fadvise(fd, 0, 0, dontneed)
+    except (OSError, ValueError):
+        pass
+
+
 def _stream_file_sha256(path: Path) -> tuple[int, str]:
     h = hashlib.sha256()
     total = 0
@@ -758,6 +774,7 @@ def _stream_file_sha256(path: Path) -> tuple[int, str]:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             total += len(chunk)
             h.update(chunk)
+        _release_file_cache(fh)
     return total, h.hexdigest()
 
 
@@ -1047,6 +1064,8 @@ def _download_stream_sha256(url: str, dest: Path, *, timeout: int = 120) -> tupl
                     raise Fail("runtime.size_limit", "Viewer archive exceeded download size limit")
                 out.write(chunk)
                 hasher.update(chunk)
+            out.flush()
+            _release_file_cache(out)
     except Fail:
         safe_dest.unlink(missing_ok=True)
         raise
