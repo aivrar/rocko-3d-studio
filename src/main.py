@@ -1,19 +1,20 @@
 """Rocko 3D Studio backend. Entry: invoke(tool, arguments, context). Never prints."""
 import base64
+from contextlib import closing
 import hashlib
-import json
 import os
+from pathlib import Path
 import re
 import shutil
 import struct
 import sys
 import uuid
-from contextlib import closing
-from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import factory
+import factory  # noqa: E402
 import mesh_budget  # noqa: E402
+import mesh_pipeline  # noqa: E402
+from rocko_core import budget, durable_io, hardware, safe_fs  # noqa: E402
 import runner  # noqa: E402
 import runtimes  # noqa: E402
 import store  # noqa: E402
@@ -22,7 +23,7 @@ from store import Fail  # noqa: E402
 REF_RE = re.compile(r"(sha256:[0-9a-f]{64})?")
 OUT_FILES = ("model.glb", "positions.f32", "indices.u32", "meta.json")
 CHUNK = 18000  # 24000 base64 characters, multiple of 12
-ASSET_LIST_MAX_BYTES = 30000  # Keeps serialized asset_list well under 36 KiB / 40 KiB stdout limit
+ASSET_LIST_MAX_BYTES = 30000  # Keeps serialized asset_list well under 35 KiB stdout limit
 
 
 def _int(a, k, lo, hi):
@@ -40,20 +41,18 @@ def _aid(a):
 
 
 def _data(ctx):
-    app = Path(ctx["db_path"]).parent.parent
-    data = app / "data"
-    if data.is_symlink():
-        raise Fail("tri.unsafe_path", "Symlinks are prohibited for data directory")
+    app = safe_fs.validate_safe_path(Path(ctx["db_path"]).parent.parent)
+    data = safe_fs.validate_safe_path(app / "data")
     return app, data
 
 
 def _assert_no_symlinks_under(base, *parts):
     cur = base
-    if cur.is_symlink():
+    if safe_fs.is_symlink_or_reparse(cur):
         raise Fail("tri.unsafe_path", f"Symlink prohibited: {cur.name}")
     for part in parts:
         cur = cur / part
-        if cur.is_symlink():
+        if safe_fs.is_symlink_or_reparse(cur):
             raise Fail("tri.unsafe_path", f"Symlink prohibited: {part}")
     return cur
 
@@ -64,13 +63,14 @@ def _writable(ctx):
 
 
 def _sha(path):
-    if Path(path).is_symlink():
-        raise Fail("tri.unsafe_path", f"Symlink prohibited: {Path(path).name}")
+    p = Path(path)
+    if safe_fs.is_symlink_or_reparse(p):
+        raise Fail("tri.unsafe_path", f"Symlink prohibited: {p.name}")
     h = hashlib.sha256()
-    with open(path, "rb") as f:
+    with open(p, "rb") as f:
         for b in iter(lambda: f.read(1 << 20), b""):
             h.update(b)
-        runtimes.evict_page_cache(f)
+        durable_io.evict_page_cache(f)
     return h.hexdigest()
 
 
@@ -92,7 +92,11 @@ def _check(row, data):
         add("error", "No source image attached")
     else:
         inbox = _assert_no_symlinks_under(data, "inbox")
-        hits = [p for p in inbox.glob(ref[7:] + ".*") if p.is_file() and not p.is_symlink()] if inbox.is_dir() else []
+        hits = (
+            [p for p in inbox.glob(ref[7:] + ".*") if p.is_file() and not safe_fs.is_symlink_or_reparse(p)]
+            if inbox.is_dir()
+            else []
+        )
         if not hits:
             add("error", "Image not found in data/inbox")
         elif _sha(hits[0]) != ref[7:]:
@@ -103,15 +107,18 @@ def _check(row, data):
     if miss:
         add("error", "Runtime missing: " + ", ".join(miss))
     if row["texture_size"] >= 4096:
-        add("warning", "4096 px textures need more VRAM")
-    add("info", "About 24 GB VRAM is expected (UNVERIFIED)")
+        add("warning", "4096 px textures require substantially more GPU memory")
+    hw = hardware.hardware_summary()
+    if hw["gpu_count"] > 0:
+        gpu_desc = ", ".join(f"{g['name']} ({g['vram_free_mb']} MB free / {g['vram_total_mb']} MB)" for g in hw["gpus"][:4])
+        add("info", f"Detected GPU(s): {gpu_desc}")
+    else:
+        add("info", "No CUDA GPU detected locally; optional GPU AI pipelines require a CUDA-capable GPU")
     return issues, img, miss
 
 
 def _json_worst_case_bytes(obj):
-    a_len = len(json.dumps(obj, ensure_ascii=True, separators=(",", ":")).encode("utf-8"))
-    u_len = len(json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-    return max(a_len, u_len)
+    return budget.worst_case_json_bytes(obj, include_newline=False)
 
 
 def asset_list(a, ctx):
@@ -119,17 +126,9 @@ def asset_list(a, ctx):
         rows = store.all_assets(c)
         total_count = store.count_assets(c)
     cols = ("id", "name", "image_ref", "status", "revision", "seed", "steps", "texture_size", "target_faces")
-    budget = ASSET_LIST_MAX_BYTES - 256  # Reserve wrapper overhead
-    used = 0
-    items = []
-    for r in rows:
-        item = {k: r[k] for k in cols}
-        item_bytes = _json_worst_case_bytes(item) + 1
-        if items and used + item_bytes > budget:
-            break
-        items.append(item)
-        used += item_bytes
-    truncated = len(items) < total_count
+    records = [{k: r[k] for k in cols} for r in rows]
+    items, truncated = budget.paginate_records(records, max_bytes=ASSET_LIST_MAX_BYTES, overhead_bytes=256)
+    truncated = truncated or (len(items) < total_count)
     return {"assets": items, "truncated": truncated, "total_count": total_count}
 
 
@@ -140,9 +139,14 @@ def asset_save(a, ctx):
         raise Fail("tri.invalid", "name must be 1..80 characters")
     if not isinstance(ref, str) or not REF_RE.fullmatch(ref):
         raise Fail("tri.invalid", "image_ref must be '' or sha256:<64 hex>")
-    v = {"name": name.strip(), "image_ref": ref, "seed": _int(a, "seed", 0, 2**31 - 1),
-         "steps": _int(a, "steps", 1, 50), "texture_size": _int(a, "texture_size", 512, 4096),
-         "target_faces": _int(a, "target_faces", 1000, 500000)}
+    v = {
+        "name": name.strip(),
+        "image_ref": ref,
+        "seed": _int(a, "seed", 0, 2**31 - 1),
+        "steps": _int(a, "steps", 1, 50),
+        "texture_size": _int(a, "texture_size", 512, 4096),
+        "target_faces": _int(a, "target_faces", 1000, 500000),
+    }
     if v["texture_size"] not in (512, 1024, 2048, 4096):
         raise Fail("tri.invalid", "texture_size must be 512, 1024, 2048 or 4096")
     aid = _aid(a) if a.get("asset_id") is not None else None
@@ -184,7 +188,7 @@ def generate_3d(a, ctx):
         runner.run(app, img, work, dict(row), ctx.get("gpu_device"), prog, aid)
         for f in OUT_FILES:
             out_f = work / f
-            if out_f.is_symlink() or not out_f.is_file():
+            if safe_fs.is_symlink_or_reparse(out_f) or not out_f.is_file():
                 raise runner.JobError("GPU job did not produce " + f)
         if (work / "model.glb").read_bytes()[:4] != b"glTF":
             raise runner.JobError("model.glb is not a GLB file")
@@ -198,10 +202,16 @@ def generate_3d(a, ctx):
             if v_count == 0 or max(indices) >= v_count:
                 raise runner.JobError("Preview mesh has out-of-range vertex indices")
         for f in OUT_FILES:
+            src_f = work / f
             dst_f = _assert_no_symlinks_under(adir, f)
-            os.replace(work / f, dst_f)
+            # Ensure durable fsync + page-cache eviction on large files before atomic publish
+            if src_f.stat().st_size >= durable_io.LARGE_FILE_THRESHOLD_BYTES:
+                with open(src_f, "r+b") as fh:
+                    os.fsync(fh.fileno())
+                    durable_io.evict_page_cache(fh.fileno())
+            os.replace(src_f, dst_f)
         stale_mat = adir / "materials.u8"
-        if stale_mat.is_symlink() or stale_mat.exists():
+        if safe_fs.is_symlink_or_reparse(stale_mat) or stale_mat.exists():
             try:
                 stale_mat.unlink()
             except FileNotFoundError:
@@ -232,8 +242,13 @@ def mesh_preview(a, ctx):
     if part == "materials" and not p.is_file():
         if off > 0:
             raise Fail("tri.invalid", "offset is past the end of the file")
-        return {"base64": "", "next_offset": 0, "done": True,
-                "vertex_count": v_count, "triangle_count": t_count}
+        return {
+            "base64": "",
+            "next_offset": 0,
+            "done": True,
+            "vertex_count": v_count,
+            "triangle_count": t_count,
+        }
     size = p.stat().st_size
     if off > size:
         raise Fail("tri.invalid", "offset is past the end of the file")
@@ -241,8 +256,13 @@ def mesh_preview(a, ctx):
         f.seek(off)
         chunk = f.read(CHUNK)
     nxt = off + len(chunk)
-    return {"base64": base64.b64encode(chunk).decode("ascii"), "next_offset": nxt, "done": nxt >= size,
-            "vertex_count": v_count, "triangle_count": t_count}
+    return {
+        "base64": base64.b64encode(chunk).decode("ascii"),
+        "next_offset": nxt,
+        "done": nxt >= size,
+        "vertex_count": v_count,
+        "triangle_count": t_count,
+    }
 
 
 def asset_export(a, ctx):
@@ -254,8 +274,12 @@ def asset_export(a, ctx):
     sha = _sha(p)
     if sha != row["output_sha"]:
         raise Fail("tri.integrity", "model.glb does not match the recorded hash")
-    return {"relative_path": f"data/assets/{aid}/model.glb", "sha256": sha,
-            "bytes": p.stat().st_size, "format": "glb"}
+    return {
+        "relative_path": f"data/assets/{aid}/model.glb",
+        "sha256": sha,
+        "bytes": p.stat().st_size,
+        "format": "glb",
+    }
 
 
 def runtime_status(a, ctx):
@@ -267,14 +291,47 @@ def rig_plan(a, ctx):
     return factory.rig_job(a, ctx, asset_export(a, ctx))
 
 
-TOOLS = {f.__name__: f for f in (asset_list, asset_save, preflight, generate_3d, mesh_preview,
-                                 asset_export, runtime_status, rig_plan, factory.backend_catalog,
-                                 factory.procedural_3d_generate, factory.mesh_repair, factory.splat_inspect,
-                                 factory.ashen_render_plan, factory.rocko_render_execute,
-                                 factory.ashen_render_execute,
-                                 mesh_budget.mesh_budget_analyze,
-                                 runtimes.backend_install, runtimes.backend_install_status,
-                                 runtimes.backend_remove, runtimes.backend_run)}
+TOOLS = {
+    f.__name__: f
+    for f in (
+        asset_list,
+        asset_save,
+        preflight,
+        generate_3d,
+        mesh_preview,
+        asset_export,
+        runtime_status,
+        rig_plan,
+        factory.backend_catalog,
+        factory.procedural_3d_generate,
+        factory.mesh_repair,
+        factory.splat_inspect,
+        factory.ashen_render_plan,
+        factory.rocko_render_execute,
+        factory.ashen_render_execute,
+        mesh_budget.mesh_budget_analyze,
+        runtimes.backend_install,
+        runtimes.backend_install_status,
+        runtimes.backend_remove,
+        runtimes.backend_run,
+        # v0.7.0 Pro 3D Asset-Production Pipeline tools
+        mesh_pipeline.mesh_process,
+        mesh_pipeline.uv_unwrap,
+        mesh_pipeline.texture_bake,
+        mesh_pipeline.rig_execute,
+        mesh_pipeline.animation_retarget,
+        mesh_pipeline.lod_generate,
+        mesh_pipeline.scene_export,
+    )
+}
+
+
+def _safe_error_response(code: str, message: str, extra: dict | None = None) -> dict:
+    payload = {"ok": False, "error": {"code": code, "message": message, **(extra or {})}}
+    try:
+        return budget.enforce_response_budget(payload, max_bytes=budget.DEFAULT_MAX_STDOUT_BYTES)
+    except Exception:
+        return {"ok": False, "error": {"code": "tri.internal", "message": "Internal serialization error"}}
 
 
 def invoke(tool, arguments, context):
@@ -286,8 +343,12 @@ def invoke(tool, arguments, context):
             raise Fail("tri.invalid", "arguments must be an object")
         out = fn(arguments, context)
         out["ok"] = True
-        return out
+        return budget.enforce_response_budget(out, max_bytes=budget.DEFAULT_MAX_STDOUT_BYTES)
     except Fail as e:
-        return {"ok": False, "error": {"code": e.code, "message": e.message, **e.extra}}
+        return _safe_error_response(e.code, e.message, e.extra)
+    except safe_fs.UnsafePathError as e:
+        return _safe_error_response("tri.unsafe_path", str(e)[:300])
+    except ValueError as e:
+        return _safe_error_response("tri.invalid", str(e)[:300])
     except Exception as e:
-        return {"ok": False, "error": {"code": "tri.internal", "message": f"{type(e).__name__}: {str(e)[:200]}"}}
+        return _safe_error_response("tri.internal", f"{type(e).__name__}: {str(e)[:200]}")

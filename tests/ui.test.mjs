@@ -10,17 +10,24 @@ const __dirname = path.dirname(__filename);
 const ROOT = path.resolve(__dirname, '..');
 const UI_DIR = path.join(ROOT, 'ui');
 const MANIFEST_PATH = path.join(ROOT, 'rocko-app.json');
+const PACKS_PATH = path.join(ROOT, 'rocko-packs.json');
 
-describe('Rocko 3D Studio v0.5.0 manifest & UI contract', () => {
-  it('rocko-app.json is valid, <= 64 KiB, zero pip bloat, and zero removed indie repo refs', () => {
+describe('Rocko 3D Studio v0.7.0 manifest, Pro UI & live-sync contract', () => {
+  it('rocko-app.json is valid, compact 1-tool-per-line, <= 60,000 B, zero pip bloat, dynamic GPU', () => {
     const raw = fs.readFileSync(MANIFEST_PATH, 'utf8');
     const bytes = Buffer.byteLength(raw, 'utf8');
-    assert.ok(bytes <= 65536, `Manifest exceeds 64 KiB cap: ${bytes} bytes`);
+    assert.ok(bytes <= 60000, `Manifest exceeds 60,000 B budget: ${bytes} bytes`);
 
     const manifest = JSON.parse(raw);
     assert.equal(manifest.app_id, 'rocko-3d-studio');
-    assert.equal(manifest.version, '0.5.0');
+    assert.equal(manifest.version, '0.7.0');
     assert.deepEqual(manifest.python.requirements, []);
+    assert.equal(manifest.resources.gpu, false);
+    assert.equal(manifest.tools.length, 27);
+
+    // Compact 1 tool per line check
+    const toolLines = raw.split(/\r?\n/).filter((ln) => ln.startsWith('{"name":'));
+    assert.equal(toolLines.length, manifest.tools.length, 'Expected 1 compact JSON tool per line');
 
     const lower = raw.toLowerCase();
     assert.ok(!lower.includes('nkieswetter/ashen-engine'), 'Manifest must not reference nkieswetter/ashen-engine');
@@ -28,19 +35,39 @@ describe('Rocko 3D Studio v0.5.0 manifest & UI contract', () => {
     assert.ok(!lower.includes('pyyaml'), 'Manifest must not include unused PyYAML');
 
     const toolNames = new Set(manifest.tools.map((t) => t.name));
-    assert.ok(toolNames.has('rocko_render_execute'));
-    assert.ok(toolNames.has('ashen_render_execute'));
-    assert.ok(toolNames.has('backend_install_status'));
-    assert.ok(toolNames.has('backend_run'));
-    assert.ok(toolNames.has('mesh_budget_analyze'));
+    for (const expected of [
+      'rocko_render_execute',
+      'ashen_render_execute',
+      'backend_install_status',
+      'backend_run',
+      'mesh_budget_analyze',
+      'rig_plan',
+      'mesh_repair',
+      'mesh_process',
+      'uv_unwrap',
+      'texture_bake',
+      'rig_execute',
+      'animation_retarget',
+      'lod_generate',
+      'scene_export',
+    ]) {
+      assert.ok(toolNames.has(expected), `Missing tool ${expected}`);
+    }
+
+    // rocko-packs.json exists and is valid JSON
+    const packsDoc = JSON.parse(fs.readFileSync(PACKS_PATH, 'utf8'));
+    assert.equal(packsDoc.schema_version, 1);
+    assert.equal(packsDoc.host_app_id, 'rocko-3d-studio');
+    assert.ok(Array.isArray(packsDoc.packs) && packsDoc.packs.length >= 10);
   });
 
-  it('ui/index.html enforces strict CSP with zero inline scripts/styles/handlers and zero CDN URLs', () => {
+  it('ui/index.html enforces strict CSP with zero inline scripts/styles/handlers and includes Pro Studio panels', () => {
     const html = fs.readFileSync(path.join(UI_DIR, 'index.html'), 'utf8');
     assert.match(html, /http-equiv="Content-Security-Policy"/i);
     assert.ok(html.includes("default-src 'none'"));
     assert.ok(html.includes("script-src 'self'"));
     assert.ok(html.includes("style-src 'self'"));
+    assert.ok(html.includes("connect-src 'none'"));
     assert.ok(!html.includes('unsafe-inline'), 'CSP must not allow unsafe-inline');
     assert.ok(!html.includes('unsafe-eval'), 'CSP must not allow unsafe-eval');
     assert.doesNotMatch(html, /<style[\s>]/i, 'No inline <style> blocks allowed');
@@ -54,28 +81,106 @@ describe('Rocko 3D Studio v0.5.0 manifest & UI contract', () => {
     assert.ok(!lower.includes('georgevibing'), 'UI must not reference georgevibing');
     assert.ok(!lower.includes('ashen'), 'UI must not reference removed Ashen engine');
     assert.ok(!lower.includes('raysynapse'), 'UI must not reference removed RaySynapse viewer');
-    assert.ok(html.includes('v0.5.0'), 'UI header should display v0.5.0');
-    assert.ok(html.includes('rocko_renderer'));
-    assert.ok(html.includes('rocko_viewport'));
+    assert.ok(html.includes('v0.7.0'), 'UI header should display v0.7.0');
+
+    // Pro UI panels present
+    for (const id of [
+      'scene-hierarchy',
+      'transform-panel',
+      'material-inspector',
+      'uv-canvas',
+      'rig-weights-list',
+      'anim-scrub',
+      'lod-compare-bars',
+      'scene-export-form',
+      'drawer-rt',
+    ]) {
+      assert.ok(html.includes(`id="${id}"`), `Missing Pro UI panel id="${id}"`);
+    }
   });
 
   it('all ui/*.js files pass node --check syntax validation', () => {
     const jsFiles = fs.readdirSync(UI_DIR).filter((f) => f.endsWith('.js'));
-    assert.ok(jsFiles.length >= 3, 'Expected app.js, bridge.js, viewport3d.js');
+    assert.ok(jsFiles.length >= 4, 'Expected app.js, bridge.js, live_sync.js, viewport3d.js');
     for (const file of jsFiles) {
       execFileSync(process.execPath, ['--check', path.join(UI_DIR, file)], { stdio: 'pipe' });
     }
   });
 
-  it('ui/app.js implements live onState auto-sync, dirty guard, and safe DOM rendering', () => {
+  it('ui/app.js implements document.hasFocus() non-sticky coalesced live sync and safe DOM rendering', () => {
     const appJs = fs.readFileSync(path.join(UI_DIR, 'app.js'), 'utf8');
-    assert.ok(appJs.includes('onState: () => refresh({ preserveDirty: true })'));
+    assert.ok(appJs.includes('document.hasFocus'), 'app.js must check document.hasFocus()');
+    assert.ok(appJs.includes('createLiveSyncController'), 'app.js must use coalesced live sync controller');
+    assert.ok(appJs.includes('onState: () => liveSync.notify()'));
     assert.ok(appJs.includes('loadedAssetKey'));
     assert.ok(appJs.includes('inspectorDirty'));
     assert.ok(!appJs.includes('innerHTML'), 'Must not use innerHTML');
     assert.ok(!appJs.includes('.style.'), 'Must not mutate .style directly under strict CSP');
     assert.ok(!appJs.toLowerCase().includes('ashen'), 'app.js must not reference legacy Ashen engine');
     assert.ok(!appJs.toLowerCase().includes('raysynapse'), 'app.js must not reference legacy RaySynapse viewer');
+  });
+
+  it('test_canvas_live_sync: unfocused editable controls never block sync, bursts coalesce, dirty foreground edits survive', async () => {
+    const liveMod = await import(pathToFileURL(path.join(UI_DIR, 'live_sync.js')).href);
+    assert.equal(typeof liveMod.createLiveSyncController, 'function');
+
+    const calls = [];
+    let focused = false;
+    let dirty = false;
+    const fakeInput = { tagName: 'INPUT', disabled: false, readOnly: false };
+    const winListeners = new Map();
+    const docListeners = new Map();
+    const fakeDoc = {
+      activeElement: fakeInput,
+      visibilityState: 'visible',
+      hasFocus: () => focused,
+      addEventListener: (ev, fn) => docListeners.set(ev, fn),
+      removeEventListener: (ev) => docListeners.delete(ev),
+    };
+    const fakeWin = {
+      addEventListener: (ev, fn) => winListeners.set(ev, fn),
+      removeEventListener: (ev) => winListeners.delete(ev),
+    };
+
+    const ctrl = liveMod.createLiveSyncController({
+      doc: fakeDoc,
+      win: fakeWin,
+      syncFn: async (opts) => {
+        calls.push(opts);
+      },
+      isDirtyFn: () => dirty,
+      debounceMs: 15,
+    });
+
+    try {
+      // 1. Document unfocused while activeElement is an <input> -> NOT considered actively editing, sync proceeds!
+      assert.equal(ctrl.hasActiveFocusedEditor(), false);
+      for (let i = 0; i < 12; i += 1) ctrl.notify();
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(calls.length, 1, '12 rapid burst notifications must coalesce into 1 sync');
+      assert.equal(calls[0].preserveDirty, false, 'Unfocused non-dirty input must not preserveDirty/block');
+
+      // 2. Document focused + active <input> + dirty foreground edit -> sync still runs with preserveDirty: true
+      focused = true;
+      dirty = true;
+      assert.equal(ctrl.hasActiveFocusedEditor(), true);
+      ctrl.notify();
+      ctrl.notify();
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(calls.length, 2);
+      assert.equal(calls[1].preserveDirty, true, 'Dirty foreground edit must survive live sync');
+
+      // 3. Blur flushes a pending sync cleanly
+      focused = false;
+      dirty = false;
+      ctrl.notify();
+      winListeners.get('blur')?.();
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(calls.length, 3);
+      assert.equal(calls[2].preserveDirty, false);
+    } finally {
+      ctrl.dispose();
+    }
   });
 
   it('ui/bridge.js dispatches host.init and host.state.changed to onInit/onState cleanly', async () => {
@@ -127,7 +232,7 @@ describe('Rocko 3D Studio v0.5.0 manifest & UI contract', () => {
           theme: 'dark',
           density: 'normal',
           state_revision: 1,
-          initial_state: { tri: { last: 'save' } },
+          initial_state: { host_key: 'keep-me' },
         },
       });
       assert.ok(initPayload);
@@ -142,13 +247,13 @@ describe('Rocko 3D Studio v0.5.0 manifest & UI contract', () => {
           app_id: 'rocko-3d-studio',
           session_nonce: 'nonce-abc',
           state_revision: 2,
-          state: { tri: { last: 'render' } },
-          tool: 'rocko_render_execute',
+          state: { host_key: 'keep-me' },
+          tool: 'mesh_process',
         },
       });
       assert.ok(statePayload);
       assert.equal(statePayload.state_revision, 2);
-      assert.equal(statePayload.tool, 'rocko_render_execute');
+      assert.equal(statePayload.tool, 'mesh_process');
     } finally {
       client.dispose();
     }

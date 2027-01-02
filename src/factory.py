@@ -3,9 +3,7 @@ import base64
 import hashlib
 import json
 import math
-import os
 import re
-import shutil
 import stat
 import struct
 import subprocess
@@ -15,6 +13,9 @@ from collections import Counter
 from contextlib import closing
 from pathlib import Path
 
+import gltf_io
+import mesh_pipeline
+from rocko_core import durable_io, safe_fs
 import runner
 import runtimes
 import showcase_mesh
@@ -323,20 +324,21 @@ def procedural_3d_generate(a, ctx):
                 raise Fail("tri.not_found", "Asset not found")
     folder = data / "procedural"
     require(folder.resolve().parent == data.resolve() and data.resolve().parent == data.parent.resolve()
-            and folder.resolve().drive.lower() != "c:" and not folder.is_symlink() and not data.is_symlink(),
+            and folder.resolve().drive.lower() != "c:" and not safe_fs.is_symlink_or_reparse(folder)
+            and not safe_fs.is_symlink_or_reparse(data),
             "Unsafe output directory")
     points, faces, face_materials = procedural_mesh(shape, size)
     payload = encode_mesh(points, faces, fmt)
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / (uuid.uuid4().hex + "." + fmt)
-    with path.open("xb") as out:
-        out.write(payload)
+    durable_io.atomic_write_bytes(path, payload)
     out_result = dict(result, relative_path="data/procedural/" + path.name, bytes=len(payload),
                       sha256=hashlib.sha256(payload).hexdigest(), vertex_count=len(points), triangle_count=len(faces))
     if aid is not None:
         assets_dir = data / "assets"
         adir = assets_dir / aid
-        require(not data.is_symlink() and not assets_dir.is_symlink() and not adir.is_symlink()
+        require(not safe_fs.is_symlink_or_reparse(data) and not safe_fs.is_symlink_or_reparse(assets_dir)
+                and not safe_fs.is_symlink_or_reparse(adir)
                 and adir.resolve().parent.parent == data.resolve()
                 and adir.resolve().drive.lower() != "c:", "Unsafe asset directory")
         glb_bytes = encode_glb(points, faces, face_materials=face_materials)
@@ -351,23 +353,15 @@ def procedural_3d_generate(a, ctx):
         if face_materials is not None:
             meta_obj["materials"] = showcase_mesh.MATERIAL_PALETTE
         meta_bytes = json.dumps(meta_obj).encode("utf-8")
-        work = adir / (".work-" + uuid.uuid4().hex[:8])
-        work.mkdir(parents=True, exist_ok=True)
-        try:
-            (work / "model.glb").write_bytes(glb_bytes)
-            (work / "positions.f32").write_bytes(positions)
-            (work / "indices.u32").write_bytes(indices)
-            (work / "meta.json").write_bytes(meta_bytes)
-            fnames = ["model.glb", "positions.f32", "indices.u32", "meta.json"]
-            if face_materials is not None:
-                (work / "materials.u8").write_bytes(bytes(face_materials))
-                fnames.append("materials.u8")
-            elif (adir / "materials.u8").is_file():
-                (adir / "materials.u8").unlink()
-            for fname in fnames:
-                os.replace(work / fname, adir / fname)
-        finally:
-            shutil.rmtree(work, ignore_errors=True)
+        adir.mkdir(parents=True, exist_ok=True)
+        durable_io.atomic_write_bytes(adir / "model.glb", glb_bytes)
+        durable_io.atomic_write_bytes(adir / "positions.f32", positions)
+        durable_io.atomic_write_bytes(adir / "indices.u32", indices)
+        durable_io.atomic_write_bytes(adir / "meta.json", meta_bytes)
+        if face_materials is not None:
+            durable_io.atomic_write_bytes(adir / "materials.u8", bytes(face_materials))
+        elif (adir / "materials.u8").is_file():
+            (adir / "materials.u8").unlink()
         glb_sha = hashlib.sha256(glb_bytes).hexdigest()
         with closing(store.connect(ctx["db_path"], False)) as c:
             store.write(c, "procedural", lambda x: store.set_status(x, aid, "ready", glb_sha))
@@ -379,19 +373,28 @@ def procedural_3d_generate(a, ctx):
 
 def source(a, ctx, extensions, *, allow_generated=False):
     rel = a.get("relative_path")
-    local = isinstance(rel, str) and re.fullmatch(r"data/(inbox|procedural)/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}", rel)
-    generated = allow_generated and isinstance(rel, str) and re.fullmatch(r"data/assets/[0-9a-f]{32}/model\.glb", rel)
-    message = ("Choose a mesh in data/inbox, data/procedural, or a generated model.glb"
+    local = isinstance(rel, str) and re.fullmatch(
+        r"data/(inbox|procedural|revisions)/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}", rel
+    )
+    generated = allow_generated and isinstance(rel, str) and (
+        bool(re.fullmatch(r"data/assets/[0-9a-f]{32}/model\.glb", rel))
+        or bool(re.fullmatch(r"data/(exports|lods)/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,119}/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,119}", rel))
+    )
+    message = ("Choose a mesh in data/inbox, data/procedural, data/revisions, or a generated model.glb"
                if allow_generated else "Choose a file in data/inbox or data/procedural")
     require(local or generated, message)
     data = data_root(ctx)
     p = data.parent / rel
     require(p.suffix.lower() in extensions, "Missing or unsupported input")
     if allow_generated:
-        folders = (data, data / "assets", p.parent) if generated else (data, p.parent)
+        if generated:
+            folders = (data, p.parent.parent, p.parent)
+        else:
+            folders = (data, p.parent)
         require(local_file_stat(p, folders), "Missing or unsupported input")
     else:
-        require(not data.is_symlink() and not p.parent.is_symlink() and not p.is_symlink()
+        require(not safe_fs.is_symlink_or_reparse(data) and not safe_fs.is_symlink_or_reparse(p.parent)
+                and not safe_fs.is_symlink_or_reparse(p)
                 and p.resolve().parent.parent == data.resolve() and p.is_file(),
                 "Missing or unsupported input")
     return p
@@ -740,14 +743,46 @@ def parse_stl(raw):
 
 
 def mesh_repair(a, ctx):
-    p = source(a, ctx, (".obj", ".stl"))
+    mode = choice(a, "mode", ("inspect", "execute"))
     fmt = choice(a, "format", ("glb", "obj", "stl", "gltf"))
     target = limit(a, "target_faces", 50000, 500000)
+
+    if "asset_id" in a and "relative_path" not in a:
+        aid = a["asset_id"]
+        require(isinstance(aid, str) and bool(store.ID_RE.fullmatch(aid)), "asset_id must be 32 lowercase hex characters")
+        p = safe_fs.assert_within_root(data_root(ctx) / "assets" / aid / "model.glb", data_root(ctx))
+        require(p.is_file(), "Missing asset model.glb")
+        source_rel = f"data/assets/{aid}/model.glb"
+    else:
+        aid = a.get("asset_id")
+        if aid is not None:
+            require(isinstance(aid, str) and bool(store.ID_RE.fullmatch(aid)), "asset_id must be 32 lowercase hex characters")
+        p = source(a, ctx, (".obj", ".stl", ".glb", ".gltf"), allow_generated=True)
+        source_rel = a["relative_path"]
+
+    if mode == "execute":
+        out = mesh_pipeline.execute_mesh_repair(
+            a, ctx, p, source_rel, fmt=fmt, target_faces=target, asset_id=aid
+        )
+        out["backends"] = [probe(data_root(ctx), n) for n in ("trimesh", "manifold3d", "open3d")]
+        out["plan"] = [
+            f"Executed non-destructive repair revision {out['revision_id']} ({out['output_relative_path']})",
+            "Welded coincident vertices, removed degenerate/duplicate faces, oriented winding, and recomputed normals",
+            f"Verified output {out['format'].upper()} bounds and topology",
+        ]
+        return out
     with p.open("rb") as f:
         raw = f.read(8 * 1024**2 + 1)
     require(len(raw) <= 8 * 1024**2, "Mesh exceeds 8 MiB")
+    ext = p.suffix.lower()
     try:
-        vertices, faces, normals = (parse_obj if p.suffix.lower() == ".obj" else parse_stl)(raw)
+        if ext == ".obj":
+            vertices, faces, normals = parse_obj(raw)
+        elif ext == ".stl":
+            vertices, faces, normals = parse_stl(raw)
+        else:
+            mdata = gltf_io.read_mesh(p)
+            vertices, faces, normals = mdata.vertices, mdata.faces, mdata.normals or []
     except ValueError:
         raise Fail("tri.invalid", "Malformed mesh data")
     require(vertices and faces, "Expected triangles")
@@ -766,7 +801,7 @@ def mesh_repair(a, ctx):
     nonmanifold = sum(n > 2 for n in edges.values())
     winding = all(balance[e] == 0 for e, count in edges.items() if count == 2)
     invalid_normals = sum(not math.isclose(math.hypot(*n), 1, abs_tol=.001) for n in normals)
-    return dict(vertex_count=len(vertices), triangle_count=len(faces), degenerate_faces=degenerate,
+    return dict(mode="inspect", vertex_count=len(vertices), triangle_count=len(faces), degenerate_faces=degenerate,
                 boundary_edges=boundary, nonmanifold_edges=nonmanifold,
                 watertight=not (boundary or nonmanifold or degenerate), winding_consistent=winding,
                 normal_count=len(normals), non_unit_normals=invalid_normals,

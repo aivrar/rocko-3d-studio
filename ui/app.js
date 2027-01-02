@@ -1,20 +1,34 @@
 import { connect } from './bridge.js';
+import { createLiveSyncController } from './live_sync.js';
 import { MATERIAL_PALETTE, StudioViewport3D } from './viewport3d.js';
 
 const APP_ID = 'rocko-3d-studio';
 const $ = (id) => document.getElementById(id);
 
 let host = null;
+let liveSync = null;
 let assets = [];
 let selected = null;
 let loadedAssetId = null;
 let loadedAssetKey = null;
 let loadingPreview = false;
 let inspectorDirty = false;
+let editingBaseRevision = null;
 let backendStatuses = [];
 let sharedRuntimesDir = '';
 let statusPollTimer = null;
+let lastUvIslands = [];
+let lastRigBones = [];
+let lastLodChain = [];
+let lastAnimClip = { name: 'idle', duration: 2.0, fps: 24, keyframes: 49 };
+let animPlaying = false;
+let animRafId = null;
+let animStartTs = 0;
+let gizmoMode = 'translate';
+let weightOverlay = false;
+
 const INSPECTOR_FIELD_IDS = ['a-name', 'a-img', 'a-seed', 'a-steps', 'a-tex', 'a-faces'];
+const TRANSFORM_FIELD_IDS = ['tx-px', 'tx-py', 'tx-pz', 'tx-rx', 'tx-ry', 'tx-rz', 'tx-sx', 'tx-sy', 'tx-sz'];
 const licenseAcceptedMap = new Map();
 const reuseTorchMap = new Map();
 
@@ -49,6 +63,15 @@ async function api(tool, payload = {}, options = {}) {
   return res;
 }
 
+function isInspectorFocusedAndDirty() {
+  if (!inspectorDirty) return false;
+  // Non-sticky: if the document does not have focus, background sync proceeds freely while preserving dirty fields
+  if (typeof document.hasFocus === 'function' && !document.hasFocus()) {
+    return true;
+  }
+  return true;
+}
+
 function syncInspectorFields(asset, { force = false } = {}) {
   if (!asset) return;
   if (inspectorDirty && !force) return;
@@ -60,6 +83,206 @@ function syncInspectorFields(asset, { force = false } = {}) {
   if (Number.isFinite(asset.target_faces)) $('a-faces').value = String(asset.target_faces);
   $('vp-label').textContent = asset.name || 'Studio Turntable Viewport';
   inspectorDirty = false;
+}
+
+function renderSceneHierarchy() {
+  const box = $('scene-hierarchy');
+  const countEl = $('hierarchy-count');
+  if (!box) return;
+  box.replaceChildren();
+
+  const nodes = [
+    { label: selected?.name || 'SceneRoot', tag: 'ROOT', depth: 0 },
+    { label: 'PrimaryMesh', tag: selected?.status === 'ready' ? 'GLB' : 'MESH', depth: 1 },
+  ];
+  if (lastRigBones.length) {
+    nodes.push({ label: `Armature (${lastRigBones.length} bones)`, tag: 'RIG', depth: 1 });
+    for (const b of lastRigBones.slice(0, 4)) {
+      nodes.push({ label: b.name, tag: `${b.primary_vertices}v`, depth: 2 });
+    }
+  }
+  if (lastLodChain.length) {
+    for (const l of lastLodChain) {
+      nodes.push({ label: l.level, tag: `${l.triangle_count.toLocaleString()} tris`, depth: 1 });
+    }
+  }
+
+  if (countEl) countEl.textContent = `${nodes.length} nodes`;
+  nodes.forEach((n, idx) => {
+    const row = document.createElement('div');
+    row.className = `tree-node depth-${n.depth}` + (idx === 0 ? ' selected' : '');
+    row.setAttribute('role', 'treeitem');
+    const lbl = document.createElement('span');
+    lbl.textContent = n.label;
+    const pill = document.createElement('span');
+    pill.className = 'pill';
+    pill.textContent = n.tag;
+    row.append(lbl, pill);
+    row.addEventListener('click', () => {
+      for (const sibling of box.querySelectorAll('.tree-node')) {
+        sibling.classList.remove('selected');
+      }
+      row.classList.add('selected');
+    });
+    box.appendChild(row);
+  });
+}
+
+function renderMaterialInspector(usedIds) {
+  const grid = $('mat-slot-list');
+  if (!grid) return;
+  grid.replaceChildren();
+  const list = usedIds && usedIds.length
+    ? usedIds.map((id) => MATERIAL_PALETTE[id]).filter(Boolean)
+    : MATERIAL_PALETTE.slice(0, 3);
+
+  for (const m of list) {
+    const card = document.createElement('div');
+    card.className = 'mat-slot-card';
+    const head = document.createElement('div');
+    head.className = 'row';
+    const dot = document.createElement('span');
+    dot.className = `mat-dot mat-dot-${m.id >= 0 && m.id <= 4 ? m.id : 0}`;
+    const name = document.createElement('strong');
+    name.textContent = m.name;
+    head.append(dot, name);
+    const meta = document.createElement('div');
+    meta.className = 'backend-meta';
+    meta.textContent = `Metal ${Math.round(m.metallic * 100)}% · Rough ${Math.round(m.roughness * 100)}%`;
+    card.append(head, meta);
+    grid.appendChild(card);
+  }
+}
+
+function drawUvViewer(islands) {
+  const canvas = $('uv-canvas');
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  const w = canvas.width;
+  const h = canvas.height;
+  ctx.clearRect(0, 0, w, h);
+  ctx.fillStyle = '#080b12';
+  ctx.fillRect(0, 0, w, h);
+
+  // Draw 8x8 UV tile checker grid
+  ctx.strokeStyle = 'rgba(148, 163, 184, 0.14)';
+  ctx.lineWidth = 1;
+  for (let i = 1; i < 8; i += 1) {
+    const gx = (w * i) / 8;
+    const gy = (h * i) / 8;
+    ctx.beginPath(); ctx.moveTo(gx, 0); ctx.lineTo(gx, h); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(0, gy); ctx.lineTo(w, gy); ctx.stroke();
+  }
+
+  const palette = ['#38bdf8', '#34d399', '#a78bfa', '#fbbf24', '#f472b6', '#60a5fa'];
+  (islands || []).forEach((isl, idx) => {
+    const rect = Array.isArray(isl.rect) ? isl.rect : [0.05, 0.05, 0.9, 0.9];
+    const x = rect[0] * w;
+    const y = (1 - (rect[1] + rect[3])) * h;
+    const rw = Math.max(4, rect[2] * w);
+    const rh = Math.max(4, rect[3] * h);
+    const col = palette[idx % palette.length];
+    ctx.fillStyle = col + '2b';
+    ctx.fillRect(x, y, rw, rh);
+    ctx.strokeStyle = col;
+    ctx.lineWidth = 1.4;
+    ctx.strokeRect(x, y, rw, rh);
+  });
+}
+
+function renderUvReport(res) {
+  lastUvIslands = res.islands || [];
+  drawUvViewer(lastUvIslands);
+  const box = $('uv-summary');
+  if (!box) return;
+  box.replaceChildren();
+  const rows = [
+    `Method: ${res.method} · ${res.island_count} UV island(s)`,
+    `UV Vertices: ${(res.uv_vertex_count || 0).toLocaleString()} · Coverage: ${Number(res.coverage_pct || 0).toFixed(1)}%`,
+    `Revision: ${res.revision_id} (${res.relative_path}) · Verified GLB: ${res.verified ? 'PASS' : 'CHECK'}`,
+  ];
+  for (const text of rows) {
+    const p = document.createElement('div');
+    p.className = 'backend-meta';
+    p.textContent = text;
+    box.appendChild(p);
+  }
+}
+
+function renderRigReport(res) {
+  lastRigBones = res.bones || [];
+  renderSceneHierarchy();
+  const box = $('rig-weights-list');
+  if (!box) return;
+  box.replaceChildren();
+  const summary = document.createElement('div');
+  summary.className = 'rig-bone-chip';
+  const sk = document.createElement('span');
+  sk.textContent = `${res.skeleton} (${res.joint_count} joints)`;
+  const wv = document.createElement('span');
+  wv.className = 'pill pill-ready';
+  wv.textContent = `W=${Number(res.min_weight_sum || 1).toFixed(3)}..${Number(res.max_weight_sum || 1).toFixed(3)}`;
+  summary.append(sk, wv);
+  box.appendChild(summary);
+
+  for (const b of lastRigBones.slice(0, 12)) {
+    const chip = document.createElement('div');
+    chip.className = 'rig-bone-chip';
+    const bn = document.createElement('span');
+    bn.textContent = b.name;
+    const vc = document.createElement('span');
+    vc.className = 'pill';
+    vc.textContent = `${b.primary_vertices}v`;
+    chip.append(bn, vc);
+    box.appendChild(chip);
+  }
+}
+
+function renderLodComparison(res) {
+  lastLodChain = res.lods || [];
+  renderSceneHierarchy();
+  const box = $('lod-compare-bars');
+  if (!box) return;
+  box.replaceChildren();
+  const maxTris = Math.max(1, ...lastLodChain.map((l) => l.triangle_count || 0));
+  for (const l of lastLodChain) {
+    const card = document.createElement('div');
+    card.className = 'lod-card';
+    const head = document.createElement('div');
+    head.className = 'budget-tier-head';
+    const lbl = document.createElement('span');
+    lbl.textContent = `${l.level} (${(l.triangle_count || 0).toLocaleString()} tris)`;
+    const badge = document.createElement('span');
+    badge.className = 'pill pill-accent';
+    badge.textContent = `-${Number(l.reduction_pct || 0).toFixed(0)}%`;
+    head.append(lbl, badge);
+
+    const prog = document.createElement('progress');
+    prog.className = 'budget-progress';
+    prog.max = maxTris;
+    prog.value = l.triangle_count || 0;
+
+    const meta = document.createElement('div');
+    meta.className = 'budget-tier-meta';
+    const s1 = document.createElement('span');
+    s1.textContent = `${(l.vertex_count || 0).toLocaleString()} verts`;
+    const s2 = document.createElement('span');
+    s2.textContent = `${((l.bytes || 0) / 1024).toFixed(1)} KB`;
+    meta.append(s1, s2);
+    card.append(head, prog, meta);
+    box.appendChild(card);
+  }
+}
+
+function updateTimelineReadout() {
+  const scrub = $('anim-scrub');
+  const readout = $('anim-time-readout');
+  if (!scrub || !readout) return;
+  const frame = Number(scrub.value) || 0;
+  const maxF = Math.max(1, Number(scrub.max) || 48);
+  const t = (frame / maxF) * (lastAnimClip.duration || 2.0);
+  readout.textContent = `${t.toFixed(2)}s / ${(lastAnimClip.duration || 2.0).toFixed(2)}s · F${frame}`;
 }
 
 function updateMaterialSwatches(usedIds) {
@@ -81,6 +304,7 @@ function updateMaterialSwatches(usedIds) {
     chip.append(dot, lbl);
     box.appendChild(chip);
   }
+  renderMaterialInspector(usedIds);
 }
 
 function updateTelemetry(stats) {
@@ -126,6 +350,8 @@ const viewport = new StudioViewport3D($('viewport'), $('axis-gizmo'), {
   onStats: updateTelemetry,
 });
 viewport.setMesh(FALLBACK_POSITIONS, FALLBACK_INDICES, null, { resetCamera: true });
+drawUvViewer([]);
+renderSceneHierarchy();
 
 async function fetchMeshPart(assetId, part) {
   const chunks = [];
@@ -188,6 +414,7 @@ async function loadPreviewMesh({ silent = false, resetCamera = false } = {}) {
     loadedAssetId = targetAsset.id;
     loadedAssetKey = `${targetAsset.id}:${targetAsset.revision}:${targetAsset.status}`;
     $('vp-label').textContent = targetAsset.name;
+    renderSceneHierarchy();
     if (badge) {
       badge.textContent = matBytes ? 'MULTI-PBR · READY' : 'STUDIO · READY';
       badge.className = 'pill pill-ready';
@@ -237,13 +464,13 @@ async function refreshBackends({ silent = false } = {}) {
     const pill = $('rt-pill');
     if (pill) {
       if (installingCount > 0) {
-        pill.textContent = `Backends: ${readyCount}/${backendStatuses.length} Ready · ${installingCount} Installing…`;
+        pill.textContent = `Engines: ${readyCount}/${backendStatuses.length} Ready · ${installingCount} Installing…`;
         pill.className = 'pill pill-accent';
       } else if (readyCount > 0) {
-        pill.textContent = `Backends: ${readyCount}/${backendStatuses.length} Ready`;
+        pill.textContent = `Engines: ${readyCount}/${backendStatuses.length} Ready`;
         pill.className = 'pill pill-ready';
       } else {
-        pill.textContent = `Backends: 0/${backendStatuses.length} Installed`;
+        pill.textContent = `Engines: 0/${backendStatuses.length} Installed`;
         pill.className = 'pill';
       }
     }
@@ -298,21 +525,30 @@ async function refresh({ preserveDirty = false } = {}) {
   const [aR] = await Promise.all([api('asset_list'), refreshBackends({ silent: true })]);
   assets = aR.assets || [];
 
-  // Preserve current selection or auto-select the top showcase/ready asset
+  // Re-evaluate dirty state AFTER await so foreground edits made mid-flight are NEVER overwritten!
+  const keepDirty = Boolean(preserveDirty || inspectorDirty);
   if (selected) {
     const updated = assets.find((a) => a.id === selected.id);
     if (updated) {
-      selected = updated;
-      if (!(preserveDirty && inspectorDirty)) {
-        syncInspectorFields(selected, { force: !preserveDirty });
+      if (keepDirty && inspectorDirty) {
+        if (editingBaseRevision === null) editingBaseRevision = selected.revision;
+        selected = { ...updated, revision: editingBaseRevision };
+      } else {
+        selected = updated;
+        editingBaseRevision = null;
+      }
+      if (!(keepDirty && inspectorDirty)) {
+        syncInspectorFields(selected, { force: !keepDirty });
       }
     }
   }
-  if (!selected && !(preserveDirty && inspectorDirty) && assets.length > 0) {
+  if (!selected && !(keepDirty && inspectorDirty) && assets.length > 0) {
     selected = assets.find((a) => a.status === 'ready') || assets[0];
-    syncInspectorFields(selected, { force: !preserveDirty });
+    editingBaseRevision = null;
+    syncInspectorFields(selected, { force: !keepDirty });
   }
   renderAssets();
+  renderSceneHierarchy();
 
   if (selected && selected.status === 'ready') {
     const nextKey = `${selected.id}:${selected.revision}:${selected.status}`;
@@ -490,7 +726,7 @@ function renderBackendsPanel() {
   if (!backendStatuses.length) {
     const n = document.createElement('div');
     n.className = 'notice notice-flush';
-    n.textContent = 'Loading 3D backend statuses…';
+    n.textContent = 'Loading 3D engine and optional pack statuses…';
     box.appendChild(n);
     return;
   }
@@ -518,11 +754,6 @@ function renderBackendsPanel() {
       nativePill.className = 'pill pill-accent';
       nativePill.textContent = 'NATIVE MIT';
       titleWrap.appendChild(nativePill);
-    } else if (b.shared_runtime) {
-      const sharedPill = document.createElement('span');
-      sharedPill.className = 'pill pill-accent';
-      sharedPill.textContent = 'SHARED';
-      titleWrap.appendChild(sharedPill);
     }
 
     const statusBadge = document.createElement('span');
@@ -729,10 +960,22 @@ function renderAssets() {
     b.textContent = `${a.status} · r${a.revision}`;
     row.append(l, b);
     row.addEventListener('click', () => {
+      const switched = selected?.id !== a.id;
       selected = a;
       inspectorDirty = false;
+      editingBaseRevision = null;
+      if (switched) {
+        // Clear asset-scoped UV, rig, and LOD panels so Asset B never displays Asset A's metadata
+        lastUvIslands = [];
+        lastRigBones = [];
+        lastLodChain = [];
+        drawUvViewer([]);
+        $('rig-weights-list')?.replaceChildren();
+        $('lod-compare-bars')?.replaceChildren();
+      }
       syncInspectorFields(a, { force: true });
       renderAssets();
+      renderSceneHierarchy();
       if (a.status === 'ready') {
         loadPreviewMesh({ silent: true, resetCamera: true });
       } else {
@@ -748,7 +991,7 @@ function renderAssets() {
 }
 
 /* =========================================================================
- * Viewport Mode & Studio Controls
+ * Viewport Mode, Transform Gizmo & Studio Controls
  * ========================================================================= */
 
 const modeButtons = document.querySelectorAll('[data-render-mode]');
@@ -757,6 +1000,34 @@ for (const btn of modeButtons) {
     const mode = btn.dataset.renderMode;
     viewport.setMode(mode);
     for (const b of modeButtons) b.classList.toggle('active', b === btn);
+  });
+}
+
+const gizmoButtons = document.querySelectorAll('[data-gizmo-mode]');
+for (const btn of gizmoButtons) {
+  btn.addEventListener('click', () => {
+    gizmoMode = btn.dataset.gizmoMode || 'translate';
+    for (const b of gizmoButtons) b.classList.toggle('active', b === btn);
+    banner(`Transform gizmo mode: ${gizmoMode}`);
+  });
+}
+
+$('btn-reset-xform')?.addEventListener('click', () => {
+  for (const id of ['tx-px', 'tx-py', 'tx-pz', 'tx-rx', 'tx-ry', 'tx-rz']) {
+    if ($(id)) $(id).value = '0';
+  }
+  for (const id of ['tx-sx', 'tx-sy', 'tx-sz']) {
+    if ($(id)) $(id).value = '1';
+  }
+  viewport.setViewPreset('hero');
+});
+
+for (const id of TRANSFORM_FIELD_IDS) {
+  $(id)?.addEventListener('change', () => {
+    const ry = Number($('tx-ry')?.value || 0);
+    if (Number.isFinite(ry)) {
+      viewport.targetYaw = (ry * Math.PI) / 180;
+    }
   });
 }
 
@@ -773,6 +1044,13 @@ $('btn-wire-overlay').addEventListener('click', () => {
   $('btn-wire-overlay').classList.toggle('active', next);
 });
 
+$('btn-weight-overlay')?.addEventListener('click', () => {
+  weightOverlay = !weightOverlay;
+  $('btn-weight-overlay').textContent = `Weights: ${weightOverlay ? 'On' : 'Off'}`;
+  $('btn-weight-overlay').classList.toggle('active', weightOverlay);
+  viewport.setMode(weightOverlay ? 'normals' : 'pbr');
+});
+
 $('btn-grid').addEventListener('click', () => {
   const next = !viewport.showGrid;
   viewport.setShowGrid(next);
@@ -787,12 +1065,51 @@ $('btn-spin').addEventListener('click', () => {
   $('btn-spin').classList.toggle('active', next);
 });
 
+$('anim-scrub')?.addEventListener('input', () => {
+  updateTimelineReadout();
+  const scrub = $('anim-scrub');
+  const frac = (Number(scrub.value) || 0) / Math.max(1, Number(scrub.max) || 48);
+  viewport.targetYaw = frac * Math.PI * 2;
+});
+
+$('btn-anim-play')?.addEventListener('click', () => {
+  animPlaying = !animPlaying;
+  $('btn-anim-play').textContent = animPlaying ? 'Pause' : 'Play';
+  if (animPlaying && animRafId === null) {
+    animStartTs = performance.now();
+    const stepAnim = (now) => {
+      if (!animPlaying) {
+        animRafId = null;
+        return;
+      }
+      const scrub = $('anim-scrub');
+      const durMs = Math.max(200, (lastAnimClip.duration || 2.0) * 1000);
+      const frac = ((now - animStartTs) % durMs) / durMs;
+      if (scrub) {
+        const maxF = Math.max(1, Number(scrub.max) || 48);
+        scrub.value = String(Math.round(frac * maxF));
+        updateTimelineReadout();
+      }
+      viewport.targetYaw = frac * Math.PI * 2;
+      animRafId = requestAnimationFrame(stepAnim);
+    };
+    animRafId = requestAnimationFrame(stepAnim);
+  } else if (!animPlaying && animRafId !== null) {
+    cancelAnimationFrame(animRafId);
+    animRafId = null;
+  }
+});
+
 for (const fieldId of INSPECTOR_FIELD_IDS) {
   const fieldEl = $(fieldId);
   if (!fieldEl) continue;
-  const markDirty = () => { inspectorDirty = true; };
+  const markDirty = () => {
+    if (!inspectorDirty && selected) editingBaseRevision = selected.revision;
+    inspectorDirty = true;
+  };
   fieldEl.addEventListener('input', markDirty);
   fieldEl.addEventListener('change', markDirty);
+  fieldEl.addEventListener('blur', () => liveSync?.flushIfPending());
 }
 
 $('btn-load-mesh').addEventListener('click', () => loadPreviewMesh({ silent: false, resetCamera: true }));
@@ -837,11 +1154,12 @@ $('btn-save').addEventListener('click', async () => {
     };
     if (selected) {
       payload.asset_id = selected.id;
-      payload.expected_revision = selected.revision;
+      payload.expected_revision = editingBaseRevision !== null ? editingBaseRevision : selected.revision;
     }
     const r = await api('asset_save', payload);
     selected = { ...(selected || {}), ...payload, id: r.asset_id, revision: r.revision };
     inspectorDirty = false;
+    editingBaseRevision = null;
     banner(`Saved 3D asset ${r.asset_id} (rev ${r.revision}).`);
     await refresh();
   } catch (e) {
@@ -877,21 +1195,48 @@ $('btn-export').addEventListener('click', async () => {
   }
 });
 
+liveSync = createLiveSyncController({
+  doc: document,
+  win: window,
+  syncFn: ({ preserveDirty }) => refresh({ preserveDirty }),
+  isDirtyFn: isInspectorFocusedAndDirty,
+  debounceMs: 60,
+});
+
 host = connect(APP_ID, {
   onInit: () => refresh().catch((e) => banner(e.message, true)),
-  onState: () => refresh({ preserveDirty: true }).catch(() => {}),
+  onState: () => liveSync.notify(),
 });
+
+function attachMeshSource(payload) {
+  const rel = typeof payload.relative_path === 'string' ? payload.relative_path.trim() : '';
+  if (rel) {
+    payload.relative_path = rel;
+    delete payload.asset_id;
+    return true;
+  }
+  delete payload.relative_path;
+  if (selected && selected.status === 'ready') {
+    payload.asset_id = selected.id;
+    return true;
+  }
+  return false;
+}
 
 for (const form of document.querySelectorAll('.factory form')) {
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
-    const output = form.nextElementSibling;
-    const button = form.querySelector('button');
+    const output = form.parentElement.querySelector('pre');
+    const button = form.querySelector('button[type="submit"]') || form.querySelector('button');
     const tool = form.dataset.tool;
     const payload = Object.fromEntries(new FormData(form));
     for (const field of form.querySelectorAll('input[type=number]')) {
       payload[field.name] = field.valueAsNumber;
     }
+    for (const cb of form.querySelectorAll('input[type=checkbox]')) {
+      payload[cb.name] = Boolean(cb.checked);
+    }
+
     if (tool === 'mesh_budget_analyze') {
       const mode = payload.source_mode || 'selected';
       const customPath = (payload.mesh_path || '').trim();
@@ -906,6 +1251,7 @@ for (const form of document.querySelectorAll('.factory form')) {
       }
       return;
     }
+
     if (tool === 'rocko_render_execute') {
       const mode = payload.source_mode || 'selected';
       const customPath = (payload.relative_path || '').trim();
@@ -914,7 +1260,7 @@ for (const form of document.querySelectorAll('.factory form')) {
       delete payload.source_mode;
       delete payload.relative_path;
       button.disabled = true;
-      output.textContent = 'Rendering with Rocko Native 3D Renderer…';
+      if (output) output.textContent = 'Rendering with Rocko Native 3D Renderer…';
       try {
         await triggerRockoRender({
           width: payload.width || 1280,
@@ -926,28 +1272,53 @@ for (const form of document.querySelectorAll('.factory form')) {
           customPath,
         });
       } catch (error) {
-        output.textContent = error.message;
+        if (output) output.textContent = error.message;
         banner(error.message, true);
       } finally {
         button.disabled = false;
       }
       return;
     }
+
+    if (tool === 'lod_generate') {
+      if (!attachMeshSource(payload)) {
+        if (output) output.textContent = 'Select a ready asset or enter a mesh path.';
+        return;
+      }
+      const r1 = Number(payload.ratio_lod1) || 0.5;
+      const r2 = Number(payload.ratio_lod2) || 0.25;
+      delete payload.ratio_lod1;
+      delete payload.ratio_lod2;
+      payload.ratios = [1.0, r1, r2];
+    } else if (['uv_unwrap', 'texture_bake', 'rig_execute', 'animation_retarget', 'mesh_process', 'scene_export'].includes(tool)) {
+      if (!attachMeshSource(payload)) {
+        if (output) output.textContent = 'Select a ready asset or enter a mesh path.';
+        return;
+      }
+      if (tool === 'scene_export' && !payload.export_name?.trim()) delete payload.export_name;
+      if (tool === 'animation_retarget') payload.auto_rig = true;
+      if (tool === 'texture_bake' && payload.resolution !== undefined) {
+        payload.resolution = Number(payload.resolution);
+      }
+    }
+
     if (tool === 'backend_run') {
       if (!payload.input_path?.trim()) delete payload.input_path;
       else payload.input_path = payload.input_path.trim();
       if (!payload.prompt?.trim()) delete payload.prompt;
       else payload.prompt = payload.prompt.trim();
     }
+
     if (tool === 'rig_plan') {
       if (!selected) {
-        output.textContent = 'Select a generated asset first.';
+        if (output) output.textContent = 'Select a generated asset first.';
         return;
       }
       payload.asset_id = selected.id;
     }
+
     button.disabled = true;
-    output.textContent = 'Working…';
+    if (output) output.textContent = 'Working…';
     try {
       const opts = tool === 'backend_run'
         ? { timeoutMs: Math.max(120000, ((Number(payload.timeout_seconds) || 300) + 30) * 1000) }
@@ -955,17 +1326,43 @@ for (const form of document.querySelectorAll('.factory form')) {
       const result = await api(tool, payload, opts);
       if (tool === 'procedural_3d_generate' && result.relative_path) {
         if (result.format === 'obj') {
-          $('repair-path').value = result.relative_path;
+          if ($('repair-path')) $('repair-path').value = result.relative_path;
           if ($('render-mesh-path')) $('render-mesh-path').value = result.relative_path;
         }
         if ($('budget-mesh-path')) $('budget-mesh-path').value = result.relative_path;
       }
-      output.textContent = tool === 'backend_catalog'
-        ? result.backends.map((pack) => pack.name + ' · ' + pack.role + ' · ' +
-            (pack.ready ? 'Files present' : 'Missing ' + pack.missing.join(', '))).join('\n')
-        : JSON.stringify(result, null, 2);
+      if (tool === 'uv_unwrap') {
+        renderUvReport(result);
+        if ($('bake-mesh-path')) $('bake-mesh-path').value = result.relative_path;
+      }
+      if (tool === 'rig_execute') {
+        renderRigReport(result);
+        if ($('anim-mesh-path')) $('anim-mesh-path').value = result.relative_path;
+      }
+      if (tool === 'animation_retarget') {
+        lastAnimClip = {
+          name: result.clip_name || 'clip',
+          duration: result.duration_seconds || 2.0,
+          fps: result.fps || 24,
+          keyframes: result.keyframe_count || 49,
+        };
+        if ($('anim-scrub')) {
+          $('anim-scrub').max = String(Math.max(1, (result.keyframe_count || 49) - 1));
+          $('anim-scrub').value = '0';
+        }
+        updateTimelineReadout();
+      }
+      if (tool === 'lod_generate') {
+        renderLodComparison(result);
+      }
+      if (output) {
+        output.textContent = tool === 'backend_catalog'
+          ? result.backends.map((pack) => pack.name + ' · ' + pack.role + ' · ' +
+              (pack.ready ? 'Files present' : 'Missing ' + pack.missing.join(', '))).join('\n')
+          : JSON.stringify(result, null, 2);
+      }
     } catch (error) {
-      output.textContent = error.message;
+      if (output) output.textContent = error.message;
     } finally {
       button.disabled = false;
     }

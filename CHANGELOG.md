@@ -2,6 +2,24 @@
 
 All notable releases of **Rocko 3D Studio** are documented here.
 
+## `v0.7.0`
+
+- **End-to-End 3D Asset-Production Pipeline (27 Agent Tools, Zero Base Pip Dependencies):**
+  - **`mesh_process` & Upgraded `mesh_repair(mode="inspect"|"execute")` (`src/mesh_pipeline.py`):** Non-destructive mesh revisions with vertex welding, degenerate/duplicate face cleanup, half-edge winding and outward orientation repair, simple hole filling, area-weighted normal & MikkTSpace-style tangent recomputation, and origin/scale normalization. Preserves `mode="inspect"` backwards-compatibly in read-only mode.
+  - **`uv_unwrap` (`src/uv.py`):** Deterministic pure-Python box, normal-chart island, planar, and cylindrical UV unwrapping with seam splitting and shelf packing, writing verified `TEXCOORD_0` accessors into GLB/OBJ (with optional `xatlas` / `blender-bpy` pack detection).
+  - **`texture_bake` (`src/materials.py`):** Pure-Python UV-space normal, AO, curvature, roughness (ORM), and base-color PNG baker with gutter edge dilation, embedding baked textures directly into glTF 2.0 PBR materials.
+  - **`rig_execute` & `animation_retarget` (`src/rigging.py`):** Fitted humanoid, quadruped, and prop skeleton generation with smooth capsule skinning (`JOINTS_0` + strictly normalized `WEIGHTS_0` summing to `1.0`) and Mixamo/HY-Motion-compatible keyframe retargeting into valid glTF 2.0 `animations` tracks (preserving `rig_plan`).
+  - **`lod_generate` (`src/lod.py`):** Progressive multi-tier Garland-Heckbert QEM decimation chain producing strictly decreasing triangle counts across LOD0 > LOD1 > LOD2 with verified GLB/OBJ exports and `lod_manifest.json`.
+  - **`scene_export` (`src/mesh_pipeline.py`, `src/gltf_io.py`, `src/rocko_core/artifacts.py`):** Multi-asset glTF 2.0 `.glb` / `.obj` exporter emitting verified Artifact Exchange v1 receipts and optional `rmm:` turntable handoffs for downstream apps.
+  - **Strict glTF 2.0 Validator (`src/gltf_io.py`):** Deep binary verification of GLB container alignment, `POSITION` accessor min/max bounds, finite coordinates, unit normals, valid `TEXCOORD_0`, normalized `WEIGHTS_0`, valid material/texture/image indices, and monotonic animation timestamps.
+  - **Optional Pack Catalog (`rocko-packs.json`):** Metadata-only catalog declaring `blender-bpy`, `trimesh`, `manifold3d`, `open3d`, `xatlas`, `meshoptimizer`, `trellis2`, `triposr`, `unirig`, `hunyuan3d2`, `hy_motion`, and `nerfstudio` with explicit license badges, regional notices, and dynamic VRAM tiers.
+- **Pro Studio Canvas UI (`ui/`):** Adds Scene Hierarchy tree, Transform Gizmo & numeric editor, PBR Material Inspector, offline 2D UV Island Viewer, Bone-Weight Visualizer, Animation Timeline Scrubber, Interactive LOD0/LOD1/LOD2 Triangle Comparison Bar, and upgraded Pack Drawer under strict offline CSP (`connect-src 'none'`).
+- **Host Integrity, Durability & Reliability Fixes (`src/rocko_core/`):**
+  - Preserves host `app_state.state_json`, all custom host columns, and existing SQLite `journal_mode` (`DELETE` or `WAL`) across all database operations; stores app-specific metadata in application-owned `tri_app_meta` and `tri_mesh_revisions` tables and verifies SQLite sidecars via `lstat`.
+  - Implements focus-aware, non-sticky, coalesced live sync (`ui/live_sync.js` using `document.hasFocus()`) so unfocused editable controls never block updates while bursts coalesce and active foreground edits survive.
+  - Centralizes atomic durable writes (`sibling temp -> os.fsync -> Linux POSIX_FADV_DONTNEED` for `>= 4 MiB`, with cleanup on failure) across renderer, mesh export, revisions, and generation outputs.
+  - Enforces dual ASCII+UTF-8 `<= 35,000 B` stdout budgeting with ANSI/control stripping and NaN/Inf rejection, guarded Windows PID checks with creation-time reuse defense, dynamic GPU discovery (`resources.gpu: false`, `min_vram_mb: 0`), and compact 1-tool-per-line manifest formatting (`<= 60,000 B`).
+
 ## `v0.5.0`
 
 - **100% Native MIT 3D Engines (`rocko_renderer` & `rocko_viewport`):** Replaces external third-party indie renderer/viewer installs with two built-in MIT engines ready immediately with zero external downloads:

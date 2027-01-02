@@ -179,11 +179,11 @@ class BackendTests(unittest.TestCase):
 
     def test_manifest_object_schemas_are_strict(self):
         raw = (Path(__file__).parents[1] / "rocko-app.json").read_text(encoding="utf-8")
-        self.assertLessEqual(len(raw.encode("utf-8")), 65536)
+        self.assertLessEqual(len(raw.encode("utf-8")), 60000)
         self.assertNotIn("nkieswetter/ashen-engine", raw.lower())
         self.assertNotIn("georgevibing/raysynapse", raw.lower())
         manifest = json.loads(raw)
-        self.assertEqual(manifest["version"], "0.5.0")
+        self.assertEqual(manifest["version"], "0.7.0")
         self.assertEqual(manifest["python"]["requirements"], [])
         self.assertCountEqual([tool["name"] for tool in manifest["tools"]], main.TOOLS.keys())
 
@@ -1194,14 +1194,21 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(bad_ext["error"]["code"], "tri.invalid")
 
     def test_3d04_3d06_3d07_store_wal_materials_cleanup_and_license(self):
-        # 1. SQLite WAL + busy_timeout=30000 + state_revision column
+        # 1. Existing host DB preserves its journal_mode (DELETE), while a fresh private DB enables WAL + busy_timeout=30000
         with closing(store.connect(self.context["db_path"], False)) as conn:
-            mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+            existing_mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
             busy_ms = conn.execute("PRAGMA busy_timeout").fetchone()[0]
             cols = {row[1] for row in conn.execute("PRAGMA table_info(app_state)").fetchall()}
-        self.assertEqual(mode.lower(), "wal")
+        self.assertEqual(existing_mode.lower(), "delete")
         self.assertEqual(busy_ms, 30000)
         self.assertIn("state_revision", cols)
+
+        fresh_db = self.root / "state" / "fresh_private.db"
+        with closing(store.connect(fresh_db, False)) as fresh_conn:
+            fresh_mode = fresh_conn.execute("PRAGMA journal_mode").fetchone()[0]
+            fresh_busy = fresh_conn.execute("PRAGMA busy_timeout").fetchone()[0]
+        self.assertEqual(fresh_mode.lower(), "wal")
+        self.assertEqual(fresh_busy, 30000)
 
         # 2. 3D-07: asset_list returns generation params & renaming ready asset preserves ready status
         custom = dict(name="Drone Alpha", image_ref="", seed=777, steps=24, texture_size=2048, target_faces=120000)

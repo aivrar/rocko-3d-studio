@@ -25,5 +25,7 @@ jobs:
         run: ruff check --select E4,E7,E9,F src tests
       - name: Run pytest suite
         run: python -m pytest -q
+      - name: Run unittest suite with strict ResourceWarning check
+        run: python -W error::ResourceWarning -m unittest discover -s tests
       - name: Run Node UI contract tests
         run: node --test tests/ui.test.mjs

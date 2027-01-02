@@ -54,11 +54,11 @@ class Wave4SecurityAndReliabilityTests(unittest.TestCase):
         self.ctx = _make_ctx(self.app_root)
         self.data_dir = self.app_root / "data"
 
-    def test_version_bumped_to_0_5_0(self):
+    def test_version_bumped_to_0_7_0(self):
         manifest = json.loads((ROOT / "rocko-app.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["version"], "0.5.0")
+        self.assertEqual(manifest["version"], "0.7.0")
         self.assertEqual(manifest["python"]["requirements"], [])
-        self.assertEqual(runtimes.VIEWER_USER_AGENT, "Rocko3DStudio/0.5.0")
+        self.assertEqual(runtimes.VIEWER_USER_AGENT, "Rocko3DStudio/0.7.0")
 
     # ------------------------------------------------------------------
     # Fix 1: argparse allow_abbrev=False + reserved prefix & data/ lockdown
@@ -344,9 +344,12 @@ class Wave4SecurityAndReliabilityTests(unittest.TestCase):
         app_js = (ROOT / "ui" / "app.js").read_text(encoding="utf-8")
         self.assertIn("let inspectorDirty = false;", app_js)
         self.assertIn("INSPECTOR_FIELD_IDS", app_js)
-        self.assertIn("onState: () => refresh({ preserveDirty: true })", app_js)
+        self.assertIn("document.hasFocus", app_js)
+        self.assertIn("createLiveSyncController", app_js)
+        self.assertIn("onState: () => liveSync.notify()", app_js)
         self.assertIn("if (inspectorDirty && !force) return;", app_js)
-        self.assertIn("if (!(preserveDirty && inspectorDirty))", app_js)
+        self.assertIn("if (!(keepDirty && inspectorDirty))", app_js)
+        self.assertIn("editingBaseRevision", app_js)
         self.assertIn("loadedAssetKey", app_js)
 
     # ------------------------------------------------------------------

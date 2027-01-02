@@ -17,6 +17,7 @@ Zero third-party indie engine dependencies:
 from __future__ import annotations
 
 import base64
+import io
 import json
 import math
 import shutil
@@ -27,6 +28,8 @@ import time
 import zlib
 from pathlib import Path
 from typing import Any
+
+from rocko_core import durable_io
 
 # Default multi-material palette matching showcase_mesh.MATERIAL_PALETTE
 DEFAULT_PALETTE = [
@@ -544,8 +547,9 @@ def _render_moderngl_frames(
                 ctx.copy_framebuffer(resolve_fbo, msaa_fbo)
             raw = resolve_fbo.read(components=3)
             img = Image.frombytes("RGB", (width, height), raw).transpose(Image.FLIP_TOP_BOTTOM)
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            img.save(out_path, format="PNG")
+            buf_png = io.BytesIO()
+            img.save(buf_png, format="PNG")
+            durable_io.atomic_write_bytes(out_path, buf_png.getvalue())
 
         if msaa_fbo is not None:
             msaa_fbo.release()
@@ -568,8 +572,7 @@ def _write_png_stdlib(path: Path, width: int, height: int, rgb_bytes: bytearray)
         raw.extend(rgb_bytes[row_start : row_start + stride])
     ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
     png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw), 6)) + chunk(b"IEND", b"")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(png)
+    durable_io.atomic_write_bytes(path, png)
 
 
 def _project_triangles(verts, faces, face_colors, width, height, camera, light, pass_mode: str):
@@ -680,8 +683,9 @@ def _render_software_frame(verts, faces, face_colors, width, height, camera, lig
                 bg[:, :, 1] = vals
                 bg[:, :, 2] = vals
 
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        Image.fromarray(bg, mode="RGB").save(out_path, format="PNG")
+        buf_png = io.BytesIO()
+        Image.fromarray(bg, mode="RGB").save(buf_png, format="PNG")
+        durable_io.atomic_write_bytes(out_path, buf_png.getvalue())
         logs.append(f"Rendered {len(tris)} triangles ({pass_mode}) via NumPy Z-buffer + Pillow ({width}x{height})")
         return "rocko_renderer.software_numpy"
     except ImportError:
@@ -808,7 +812,7 @@ def render_scene(spec: dict[str, Any]) -> dict[str, Any]:
             renderer_used = _render_software_frame(verts, faces, face_colors, width, height, cam, light, fpath, pass_mode, logs)
 
     if turntable_frames > 1:
-        shutil.copyfile(frame_paths[0], out_path)
+        durable_io.atomic_write_bytes(out_path, frame_paths[0].read_bytes())
 
     turntable_video_path = ""
     if turntable_frames > 1 and turntable_video:

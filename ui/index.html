@@ -15,12 +15,12 @@
         <span class="brand-mark" aria-hidden="true">3D</span>
         <span>Rocko 3D Studio</span>
       </div>
-      <span class="pill pill-accent">PBR ASSET FACTORY · v0.5.0</span>
+      <span class="pill pill-accent">PRO 3D PIPELINE · v0.7.0</span>
       <span id="rt-pill" class="pill">Checking 3D Backends…</span>
       <span class="spacer"></span>
       <button id="btn-render-quick" class="btn" type="button">Render 3D PNG</button>
       <button id="btn-refresh" class="btn" type="button">Refresh</button>
-      <button id="btn-runtime" class="btn btn-primary" type="button">3D Engines &amp; Install</button>
+      <button id="btn-runtime" class="btn btn-primary" type="button">Packs &amp; 3D Engines</button>
     </header>
     <div id="banner" class="notice" hidden></div>
 
@@ -31,6 +31,38 @@
           <button id="btn-new" class="btn btn-xs" type="button">+ New</button>
         </div>
         <div id="asset-list" class="stack asset-list"></div>
+
+        <hr class="divider">
+        <div class="section-head">
+          <span class="section-title">Scene Hierarchy</span>
+          <span id="hierarchy-count" class="pill">1 node</span>
+        </div>
+        <div id="scene-hierarchy" class="stack hierarchy-tree" role="tree" aria-label="Scene Hierarchy"></div>
+
+        <hr class="divider">
+        <div class="section-head">
+          <span class="section-title">Transform Gizmo</span>
+          <div class="seg-group" role="group" aria-label="Transform gizmo mode">
+            <button class="seg-btn active" type="button" data-gizmo-mode="translate">Move</button>
+            <button class="seg-btn" type="button" data-gizmo-mode="rotate">Rot</button>
+            <button class="seg-btn" type="button" data-gizmo-mode="scale">Scale</button>
+          </div>
+        </div>
+        <div id="transform-panel" class="transform-grid">
+          <label class="field">Pos X <input id="tx-px" class="field" type="number" step="0.1" value="0"></label>
+          <label class="field">Pos Y <input id="tx-py" class="field" type="number" step="0.1" value="0"></label>
+          <label class="field">Pos Z <input id="tx-pz" class="field" type="number" step="0.1" value="0"></label>
+          <label class="field">Rot X <input id="tx-rx" class="field" type="number" step="5" value="0"></label>
+          <label class="field">Rot Y <input id="tx-ry" class="field" type="number" step="5" value="0"></label>
+          <label class="field">Rot Z <input id="tx-rz" class="field" type="number" step="5" value="0"></label>
+          <label class="field">Scl X <input id="tx-sx" class="field" type="number" step="0.1" value="1"></label>
+          <label class="field">Scl Y <input id="tx-sy" class="field" type="number" step="0.1" value="1"></label>
+          <label class="field">Scl Z <input id="tx-sz" class="field" type="number" step="0.1" value="1"></label>
+        </div>
+        <div class="row">
+          <button id="btn-reset-xform" class="btn btn-xs" type="button">Reset Transform</button>
+        </div>
+
         <hr class="divider">
         <span class="section-title">Asset Inspector</span>
         <label class="field">Asset Name <input id="a-name" class="field" placeholder="e.g. Valkyrie Recon Drone"></label>
@@ -78,6 +110,7 @@
                 </div>
                 <div class="hud-sub-row">
                   <button id="btn-wire-overlay" class="btn btn-xs btn-hud" type="button">Wire: Off</button>
+                  <button id="btn-weight-overlay" class="btn btn-xs btn-hud" type="button">Weights: Off</button>
                   <button id="btn-grid" class="btn btn-xs btn-hud active" type="button">Grid: On</button>
                   <button id="btn-spin" class="btn btn-xs btn-hud active" type="button">Spin: On</button>
                   <button class="btn btn-xs btn-hud" type="button" data-cam-preset="hero">3/4</button>
@@ -103,8 +136,8 @@
 
         <section class="factory">
           <div class="factory-head">
-            <span class="section-title">Asset Factory · 0.5.0 Live Pipelines</span>
-            <span class="pill">2 Native MIT Engines · 6 Optional AI Pipelines · LOD Budget</span>
+            <span class="section-title">Asset Production Pipeline · v0.7.0</span>
+            <span class="pill">2 Native MIT Engines · 27 Tools · UV · Bake · Rig · Retarget · QEM LOD</span>
           </div>
 
           <details open id="budget-details"><summary>Mesh LOD &amp; Engine Budget Readout (STL / OBJ / GLTF / GLB)</summary>
@@ -116,7 +149,7 @@
                   <option value="path">Safe local path (off C:)</option>
                 </select>
               </label>
-              <label>Mesh path <input id="budget-mesh-path" name="mesh_path" placeholder="data/procedural/... or data/inbox/model.glb"></label>
+              <label>Mesh path <input id="budget-mesh-path" name="mesh_path" placeholder="data/procedural/... or data/revisions/..."></label>
               <button class="btn btn-primary" type="submit">Analyze Budget</button>
               <span id="budget-tier-pill" class="pill">Awaiting mesh…</span>
             </form>
@@ -126,6 +159,130 @@
               <div id="budget-lods" class="budget-lod-strip"></div>
               <ul id="budget-advice" class="budget-advice-list"></ul>
             </div>
+          </details>
+
+          <details id="lod-panel"><summary>Progressive Multi-Tier LOD Generator (LOD0 / LOD1 / LOD2 Comparison)</summary>
+            <form id="lod-generate-form" class="row" data-tool="lod_generate">
+              <label>Mesh path <input id="lod-mesh-path" name="relative_path" placeholder="Leave blank for selected asset GLB"></label>
+              <label>Format <select name="format"><option value="glb" selected>glb</option><option value="obj">obj</option></select></label>
+              <label>LOD1 Ratio <input name="ratio_lod1" class="num-input-sm" type="number" step="0.05" min="0.1" max="0.9" value="0.5"></label>
+              <label>LOD2 Ratio <input name="ratio_lod2" class="num-input-sm" type="number" step="0.05" min="0.05" max="0.7" value="0.25"></label>
+              <button class="btn btn-primary" type="submit">Generate LOD Chain</button>
+            </form>
+            <div id="lod-compare-bars" class="lod-compare-grid" aria-live="polite"></div>
+            <pre aria-live="polite"></pre>
+          </details>
+
+          <details id="uv-panel"><summary>2D UV Island Unwrapper &amp; Viewer (TEXCOORD_0)</summary>
+            <form id="uv-unwrap-form" class="row" data-tool="uv_unwrap">
+              <label>Mesh path <input id="uv-mesh-path" name="relative_path" placeholder="Leave blank for selected asset GLB"></label>
+              <label>Method
+                <select name="method">
+                  <option value="box" selected>box (6-axis atlas)</option>
+                  <option value="chart">chart (normal islands)</option>
+                  <option value="planar">planar</option>
+                  <option value="cylindrical">cylindrical</option>
+                </select>
+              </label>
+              <label>Margin <input name="island_margin" class="num-input-sm" type="number" step="0.005" min="0.002" max="0.1" value="0.02"></label>
+              <label>Format <select name="format"><option value="glb" selected>glb</option><option value="obj">obj</option></select></label>
+              <button class="btn btn-primary" type="submit">Unwrap UVs</button>
+            </form>
+            <div class="uv-viewer-row">
+              <canvas id="uv-canvas" class="uv-canvas" width="220" height="220"></canvas>
+              <div id="uv-summary" class="stack grow">
+                <span class="empty-hint">Run UV Unwrap to visualize packed 2D UV islands and atlas coverage.</span>
+              </div>
+            </div>
+            <pre aria-live="polite"></pre>
+          </details>
+
+          <details id="material-inspector"><summary>PBR Material Inspector &amp; Texture Baker (Normal / AO / Curvature / Roughness)</summary>
+            <div id="mat-slot-list" class="mat-inspector-grid"></div>
+            <form id="texture-bake-form" class="row" data-tool="texture_bake">
+              <label>Mesh path <input id="bake-mesh-path" name="relative_path" placeholder="Leave blank for selected asset GLB"></label>
+              <label>Resolution
+                <select name="resolution">
+                  <option value="128">128</option>
+                  <option value="256" selected>256</option>
+                  <option value="512">512</option>
+                  <option value="1024">1024</option>
+                </select>
+              </label>
+              <label>Roughness <input id="mat-rough" name="roughness_factor" class="num-input-sm" type="number" step="0.05" min="0" max="1" value="0.45"></label>
+              <label>Metallic <input id="mat-metal" name="metallic_factor" class="num-input-sm" type="number" step="0.05" min="0" max="1" value="0.15"></label>
+              <button class="btn btn-primary" type="submit">Bake PBR Maps</button>
+            </form>
+            <pre aria-live="polite"></pre>
+          </details>
+
+          <details id="rig-panel"><summary>Auto-Rigging &amp; Bone-Weight Visualizer (JOINTS_0 / WEIGHTS_0)</summary>
+            <form id="rig-execute-form" class="row" data-tool="rig_execute">
+              <label>Mesh path <input id="rig-mesh-path" name="relative_path" placeholder="Leave blank for selected asset GLB"></label>
+              <label>Skeleton
+                <select name="skeleton">
+                  <option value="humanoid" selected>humanoid</option>
+                  <option value="quadruped">quadruped</option>
+                  <option value="prop">prop</option>
+                </select>
+              </label>
+              <label>Max Bones <input name="max_bones" class="num-input-sm" type="number" min="1" max="256" value="64"></label>
+              <button class="btn btn-primary" type="submit">Execute Rig</button>
+            </form>
+            <div id="rig-weights-list" class="rig-bone-grid" aria-live="polite"></div>
+            <pre aria-live="polite"></pre>
+          </details>
+
+          <details id="anim-panel"><summary>Animation Retargeting &amp; Timeline Scrubber</summary>
+            <form id="anim-retarget-form" class="row" data-tool="animation_retarget">
+              <label>Rigged GLB <input id="anim-mesh-path" name="relative_path" placeholder="data/revisions/rev_...glb or leave blank"></label>
+              <label>Preset
+                <select name="preset">
+                  <option value="idle" selected>idle</option>
+                  <option value="walk">walk</option>
+                  <option value="run">run</option>
+                  <option value="wave">wave</option>
+                  <option value="turntable_hover">turntable_hover</option>
+                </select>
+              </label>
+              <label>Duration (s) <input name="duration_seconds" class="num-input-sm" type="number" step="0.2" min="0.2" max="30" value="2"></label>
+              <label>FPS <input name="fps" class="num-input-sm" type="number" min="4" max="60" value="24"></label>
+              <button class="btn btn-primary" type="submit">Retarget Clip</button>
+            </form>
+            <div class="timeline-bar">
+              <button id="btn-anim-play" class="btn btn-xs" type="button">Play</button>
+              <input id="anim-scrub" class="grow" type="range" min="0" max="48" value="0" aria-label="Animation timeline scrubber">
+              <span id="anim-time-readout" class="pill">0.00s / 2.00s · F0</span>
+            </div>
+            <pre aria-live="polite"></pre>
+          </details>
+
+          <details id="process-panel"><summary>Non-Destructive Mesh Processing &amp; Real Topology Repair</summary>
+            <form id="mesh-process-form" class="row" data-tool="mesh_process">
+              <label>Mesh path <input id="process-mesh-path" name="relative_path" placeholder="Leave blank for selected asset GLB"></label>
+              <label>Format <select name="format"><option value="glb" selected>glb</option><option value="obj">obj</option><option value="stl">stl</option></select></label>
+              <label>Target Extent <input name="target_extent" class="num-input-sm" type="number" step="0.5" min="0.1" max="1000" value="2"></label>
+              <button class="btn btn-primary" type="submit">Process &amp; Clean Mesh</button>
+            </form>
+            <pre aria-live="polite"></pre>
+          </details>
+
+          <details id="export-panel"><summary>Verified Scene Export &amp; Cross-App Handoff (Artifact v1 / rmm:)</summary>
+            <form id="scene-export-form" class="row" data-tool="scene_export">
+              <label>Mesh path <input id="export-mesh-path" name="relative_path" placeholder="Leave blank for selected asset GLB"></label>
+              <label>Export Name <input name="export_name" placeholder="hero_scene"></label>
+              <label>Format <select name="format"><option value="glb" selected>glb</option><option value="obj">obj</option></select></label>
+              <label>Target App
+                <select name="target_consumer">
+                  <option value="rocko-game-studio" selected>rocko-game-studio</option>
+                  <option value="rocko-video-studio">rocko-video-studio</option>
+                  <option value="generic">generic</option>
+                </select>
+              </label>
+              <label><input type="checkbox" name="include_turntable" value="1"> Include rmm: turntable</label>
+              <button class="btn btn-primary" type="submit">Export Verified Scene</button>
+            </form>
+            <pre aria-live="polite"></pre>
           </details>
 
           <details><summary>Rocko Native Offscreen 3D Render (MIT · live execution)</summary>
@@ -139,7 +296,7 @@
                   <option value="path">Custom mesh path (.obj/.glb/.gltf/.stl)</option>
                 </select>
               </label>
-              <label>Mesh path <input id="render-mesh-path" name="relative_path" placeholder="data/procedural/... or data/inbox/..."></label>
+              <label>Mesh path <input id="render-mesh-path" name="relative_path" placeholder="data/procedural/... or data/revisions/..."></label>
               <label>Pass
                 <select name="pass_mode">
                   <option value="beauty" selected>beauty</option>
@@ -188,16 +345,17 @@
             </form>
             <pre aria-live="polite"></pre>
           </details>
-          <details><summary>Mesh inspection &amp; repair</summary>
+          <details><summary>Mesh inspection &amp; repair (inspect / execute)</summary>
             <form class="row" data-tool="mesh_repair">
-              <label>OBJ or STL <input id="repair-path" name="relative_path" required placeholder="data/inbox/model.stl"></label>
+              <label>Mesh path <input id="repair-path" name="relative_path" required placeholder="data/inbox/model.stl"></label>
+              <label>Mode <select name="mode"><option value="inspect">inspect</option><option value="execute" selected>execute (write repaired revision)</option></select></label>
               <label>Faces <input name="target_faces" type="number" min="1" max="500000" required value="50000"></label>
               <label>Convert to <select name="format"><option>glb</option><option>obj</option><option>stl</option><option>gltf</option></select></label>
-              <button class="btn" type="submit">Inspect and plan</button>
+              <button class="btn" type="submit">Run Repair / Inspect</button>
             </form>
             <pre aria-live="polite"></pre>
           </details>
-          <details><summary>UniRig · selected GLB</summary>
+          <details><summary>UniRig · plan (selected GLB)</summary>
             <form class="row" data-tool="rig_plan">
               <label>Skeleton <select name="skeleton"><option>humanoid</option><option>quadruped</option><option>generic</option></select></label>
               <label>Bone limit <input name="max_bones" type="number" required min="1" max="256" value="64"></label>
@@ -226,8 +384,8 @@
     <aside id="drawer-rt" class="drawer" hidden>
       <div class="row row-between">
         <div>
-          <strong>3D Engines &amp; Optional AI Pipelines</strong>
-          <div id="rt-shared-path" class="backend-path">Native MIT engines ready · Optional GPU runtimes stay off C:</div>
+          <strong>Packs &amp; 3D Engines</strong>
+          <div id="rt-shared-path" class="backend-path">Native MIT engines ready · Optional packs &amp; GPU runtimes stay off C:</div>
         </div>
         <div class="row">
           <button id="btn-rt-refresh" class="btn btn-xs" type="button">Refresh</button>

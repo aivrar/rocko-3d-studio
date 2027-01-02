@@ -29,18 +29,18 @@ import sqlite3
 import stat
 import subprocess
 import sys
-import tempfile
 import time
 import uuid
 from pathlib import Path
 from typing import Any
 
+from rocko_core import durable_io, processes, safe_fs
 import runner
 import showcase_mesh
 import store
 from store import Fail
 
-APP_VERSION = "0.5.0"
+APP_VERSION = "0.7.0"
 RECEIPT_FILENAME = "install.json"
 STATE_FILENAME = "install_state.json"
 LOG_FILENAME = "install.log"
@@ -308,16 +308,7 @@ def _is_c_drive_path(p: Path) -> bool:
 
 
 def _is_symlink_or_junction(path: Path) -> bool:
-    junction_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None)
-    try:
-        info = path.lstat()
-    except OSError:
-        return False
-    if stat.S_ISLNK(info.st_mode):
-        return True
-    if junction_tag and getattr(info, "st_reparse_tag", 0) == junction_tag:
-        return True
-    return False
+    return safe_fs.is_symlink_or_reparse(path)
 
 
 def validate_safe_path(path: str | os.PathLike[str], *, require_absolute: bool = False) -> Path:
@@ -468,21 +459,7 @@ def backend_paths(backend: str, data_dir: Path) -> dict[str, Path]:
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     safe_dest = validate_safe_path(path)
-    safe_dest.parent.mkdir(parents=True, exist_ok=True)
-    raw = (json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
-    fd, tmp_name = tempfile.mkstemp(dir=str(safe_dest.parent), prefix=".tmp_", suffix=".json")
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(raw)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_name, safe_dest)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+    durable_io.atomic_write_json(safe_dest, payload, indent=2, sort_keys=True, always_fsync=True)
 
 
 def _read_json_if_valid(path: Path) -> dict[str, Any] | None:
@@ -499,47 +476,9 @@ def _read_json_if_valid(path: Path) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
-def _is_pid_alive(pid: Any) -> bool:
-    """Windows-safe process liveness check. Never calls os.kill(pid, 0) on os.name == 'nt'."""
-    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
-        return False
-    if os.name == "nt":
-        try:
-            import ctypes
-
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            handle = kernel32.OpenProcess(0x1000, False, int(pid))
-            if not handle:
-                return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED -> alive
-            try:
-                exit_code = ctypes.c_ulong()
-                ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
-                return bool(ok and exit_code.value == 259)  # STILL_ACTIVE
-            finally:
-                kernel32.CloseHandle(handle)
-        except Exception:
-            return False
-    # POSIX only: check /proc/<pid>/stat for Linux zombie state before os.kill(pid, 0)
-    proc_stat = Path(f"/proc/{pid}/stat")
-    if proc_stat.is_file():
-        try:
-            text = proc_stat.read_text(encoding="utf-8", errors="replace")
-            rparen = text.rfind(")")
-            if rparen != -1:
-                fields = text[rparen + 2 :].split()
-                if fields and fields[0] == "Z":
-                    return False
-        except OSError:
-            pass
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
+def _is_pid_alive(pid: Any, *, expected_create_time: int | None = None) -> bool:
+    """Windows-safe process liveness check with optional PID creation-time guard. Never calls os.kill on nt."""
+    return processes.is_pid_alive(pid, expected_create_time=expected_create_time)
 
 
 _ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
@@ -741,7 +680,8 @@ def _active_run_pid(paths: dict[str, Path]) -> int | None:
         if not lock_data:
             continue
         pid = lock_data.get("pid")
-        if _is_pid_alive(pid):
+        ct = lock_data.get("create_time")
+        if _is_pid_alive(pid, expected_create_time=ct if isinstance(ct, int) else None):
             return int(pid)
         if lock_path != paths["run_lock_path"]:
             try:
@@ -758,7 +698,8 @@ def _active_install_pid(paths: dict[str, Path]) -> int | None:
     if state_data.get("state") != "installing":
         return None
     pid = state_data.get("pid")
-    if _is_pid_alive(pid):
+    ct = state_data.get("create_time")
+    if _is_pid_alive(pid, expected_create_time=ct if isinstance(ct, int) else None):
         return int(pid)
     return None
 
@@ -775,14 +716,16 @@ def _install_spawn_lock(paths: dict[str, Path]):
     while True:
         try:
             fd = os.open(lock_path, flags, 0o600)
+            my_pid = os.getpid()
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(json.dumps({"pid": os.getpid(), "ts": time.time()}))
+                fh.write(json.dumps({"pid": my_pid, "create_time": processes.get_process_creation_time(my_pid), "ts": time.time()}))
             acquired = True
             break
         except FileExistsError:
             stale = _read_json_if_valid(lock_path)
             stale_pid = stale.get("pid") if stale else None
-            if stale_pid and not _is_pid_alive(stale_pid):
+            stale_ct = stale.get("create_time") if stale else None
+            if stale_pid and not _is_pid_alive(stale_pid, expected_create_time=stale_ct if isinstance(stale_ct, int) else None):
                 try:
                     lock_path.unlink(missing_ok=True)
                     continue
@@ -853,26 +796,7 @@ _CACHE_RELEASE_MIN_BYTES = 4 << 20
 
 def evict_page_cache(fd_or_path: Any, *, min_bytes: int = _CACHE_RELEASE_MIN_BYTES) -> None:
     """Evict Linux/WSL2 page cache for large files via POSIX_FADV_DONTNEED when available."""
-    if not (hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED")):
-        return
-    try:
-        if isinstance(fd_or_path, (str, os.PathLike)):
-            p = Path(fd_or_path)
-            if p.is_symlink() or not p.is_file():
-                return
-            if p.stat().st_size < min_bytes:
-                return
-            fd = os.open(p, os.O_RDONLY)
-            try:
-                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-            finally:
-                os.close(fd)
-            return
-        fd = fd_or_path if isinstance(fd_or_path, int) else fd_or_path.fileno()
-        if os.fstat(fd).st_size >= min_bytes:
-            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-    except (OSError, ValueError, AttributeError):
-        pass
+    durable_io.evict_page_cache(fd_or_path, min_bytes=min_bytes)
 
 
 def _release_file_cache(handle) -> None:
@@ -1118,6 +1042,7 @@ def run_install_sync(
             "state": state,
             "phase": phase,
             "pid": None if finished else effective_pid,
+            "create_time": None if finished else processes.get_process_creation_time(effective_pid),
             "started_at": started_at,
             "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "install_path": str(paths["install_root"]),
@@ -1422,7 +1347,8 @@ def _format_status(
         raw_pid = state_data.get("pid")
         error_message = _truncate_head_bytes(_sanitize_log_text(str(state_data.get("error") or "")), MAX_ERROR_MSG_BYTES)
         if raw_state == "installing":
-            if _is_pid_alive(raw_pid):
+            raw_ct = state_data.get("create_time")
+            if _is_pid_alive(raw_pid, expected_create_time=raw_ct if isinstance(raw_ct, int) else None):
                 state = "installing"
                 pid = int(raw_pid)
                 active = True
@@ -1663,6 +1589,7 @@ def backend_install(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
                         "state": "installing",
                         "phase": "starting",
                         "pid": proc.pid,
+                        "create_time": processes.get_process_creation_time(proc.pid),
                         "started_at": started_at,
                         "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                         "install_path": str(paths["install_root"]),
@@ -1717,21 +1644,25 @@ def backend_install(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
 def _assert_legacy_dir_idle(target: Path, label: str) -> None:
     """Refuse removing a legacy runtime directory if an install or run lock PID is still alive."""
     legacy_state = _read_json_if_valid(target / STATE_FILENAME)
-    if legacy_state and legacy_state.get("state") == "installing" and _is_pid_alive(legacy_state.get("pid")):
-        raise Fail(
-            "runtime.busy",
-            f"Cannot remove legacy {label} while an installation is active (pid {legacy_state.get('pid')})",
-        )
+    if legacy_state and legacy_state.get("state") == "installing":
+        ct = legacy_state.get("create_time")
+        if _is_pid_alive(legacy_state.get("pid"), expected_create_time=ct if isinstance(ct, int) else None):
+            raise Fail(
+                "runtime.busy",
+                f"Cannot remove legacy {label} while an installation is active (pid {legacy_state.get('pid')})",
+            )
     lock_candidates: list[Path] = [target / RUN_LOCK_FILENAME]
     if target.is_dir():
         lock_candidates.extend(sorted(target.glob("run_active_*.json")))
     for lock_path in lock_candidates:
         lock_data = _read_json_if_valid(lock_path)
-        if lock_data and _is_pid_alive(lock_data.get("pid")):
-            raise Fail(
-                "runtime.busy",
-                f"Cannot remove legacy {label} while a run job is active (pid {lock_data.get('pid')})",
-            )
+        if lock_data:
+            lct = lock_data.get("create_time")
+            if _is_pid_alive(lock_data.get("pid"), expected_create_time=lct if isinstance(lct, int) else None):
+                raise Fail(
+                    "runtime.busy",
+                    f"Cannot remove legacy {label} while a run job is active (pid {lock_data.get('pid')})",
+                )
 
 
 def _remove_legacy_shared_dir(raw_backend: str, data_dir: Path, ctx: dict[str, Any]) -> dict[str, Any]:
@@ -2342,7 +2273,7 @@ def _run_native_rocko_viewport(
         import factory as _factory  # local import avoids circular startup import
 
         pts, faces, face_mats = showcase_mesh.build_valkyrie_drone(2)
-        (out_dir / staged_model_name).write_bytes(_factory.encode_glb(pts, faces, face_materials=face_mats))
+        durable_io.atomic_write_bytes(out_dir / staged_model_name, _factory.encode_glb(pts, faces, face_materials=face_mats))
 
     model_path = out_dir / staged_model_name
     model_size, model_sha = _stream_file_sha256(model_path)
@@ -2392,7 +2323,7 @@ def _run_native_rocko_viewport(
         "        httpd.serve_forever()\n"
     )
     serve_path = out_dir / "serve.py"
-    serve_path.write_text(serve_py, encoding="utf-8")
+    durable_io.atomic_write_text(serve_path, serve_py)
 
     launch_meta = {
         "backend": "rocko_viewport",
@@ -2596,6 +2527,7 @@ def backend_run(a: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
         {
             "backend": canonical,
             "pid": proc.pid,
+            "create_time": processes.get_process_creation_time(proc.pid),
             "run_id": run_id,
             "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         },

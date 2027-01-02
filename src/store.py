@@ -1,25 +1,36 @@
-"""SQLite helpers (tri_ tables). Each write also bumps the host state watermark in the same transaction."""
+"""SQLite helpers (tri_ tables). Preserves host app_state.state_json, custom columns, and journal_mode."""
+from __future__ import annotations
+
+from contextlib import closing
 import json
+from pathlib import Path
 import re
 import sqlite3
 import time
 import uuid
-from contextlib import closing
-from pathlib import Path
+
+from rocko_core import host_state, safe_fs
 
 ID_RE = re.compile(r"[0-9a-f]{32}")
 SCHEMA = """CREATE TABLE IF NOT EXISTS tri_assets(id TEXT PRIMARY KEY,name TEXT NOT NULL,
 image_ref TEXT NOT NULL,seed INTEGER NOT NULL,steps INTEGER NOT NULL,texture_size INTEGER NOT NULL,
 target_faces INTEGER NOT NULL,status TEXT NOT NULL,revision INTEGER NOT NULL,
 output_sha TEXT NOT NULL DEFAULT '',updated_ns INTEGER NOT NULL)"""
+
+REVISIONS_SCHEMA = """CREATE TABLE IF NOT EXISTS tri_mesh_revisions(
+revision_id TEXT PRIMARY KEY,
+asset_id TEXT NOT NULL DEFAULT '',
+op TEXT NOT NULL,
+source_path TEXT NOT NULL,
+output_path TEXT NOT NULL,
+sha256 TEXT NOT NULL,
+vertex_count INTEGER NOT NULL,
+triangle_count INTEGER NOT NULL,
+meta_json TEXT NOT NULL DEFAULT '{}',
+created_ns INTEGER NOT NULL)"""
+
 GEN = ("image_ref", "seed", "steps", "texture_size", "target_faces")
-
-
-APP_STATE_SCHEMA = """CREATE TABLE IF NOT EXISTS app_state(
-id INTEGER PRIMARY KEY,
-state_json TEXT NOT NULL DEFAULT '{}',
-state_revision INTEGER NOT NULL DEFAULT 0,
-updated_at_ns INTEGER NOT NULL DEFAULT 0)"""
+APP_STATE_SCHEMA = host_state.APP_STATE_SCHEMA
 
 
 class Fail(Exception):
@@ -28,26 +39,17 @@ class Fail(Exception):
         self.code, self.message, self.extra = code, message, extra
 
 
-def _ensure_state_revision_column(conn):
-    conn.execute(APP_STATE_SCHEMA)
-    cols = {row[1] for row in conn.execute("PRAGMA table_info(app_state)").fetchall()}
-    if "state_revision" not in cols:
-        conn.execute("ALTER TABLE app_state ADD COLUMN state_revision INTEGER NOT NULL DEFAULT 0")
-
-
 def connect(db_path, read_only):
-    if read_only:
-        conn = sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True, timeout=30)
-        conn.execute("PRAGMA busy_timeout = 30000")
-    else:
-        conn = sqlite3.connect(db_path, timeout=30, isolation_level=None)
-        conn.execute("PRAGMA busy_timeout = 30000")
-        conn.execute("PRAGMA journal_mode = WAL")
-        conn.execute("PRAGMA synchronous = NORMAL")
-        conn.execute(SCHEMA)
-        _ensure_state_revision_column(conn)
-    conn.row_factory = sqlite3.Row
-    return conn
+    try:
+        return host_state.connect_db(
+            db_path,
+            read_only=bool(read_only),
+            private_schema_sql=(SCHEMA, REVISIONS_SCHEMA),
+        )
+    except safe_fs.UnsafePathError as exc:
+        raise Fail("tri.unsafe_path", str(exc)) from exc
+    except ValueError as exc:
+        raise Fail("tri.invalid", str(exc)) from exc
 
 
 def get(conn, aid):
@@ -73,20 +75,8 @@ def count_assets(conn):
 
 
 def _mark(conn, kind, aid):
-    now = time.time_ns()
-    row = conn.execute("SELECT state_json FROM app_state WHERE id=1").fetchone()
-    if row is None:
-        conn.execute("INSERT INTO app_state(id,state_json,state_revision,updated_at_ns) VALUES(1,'{}',0,?)", (now,))
-        row = ("{}",)
-    try:
-        state = json.loads(row[0] or "{}")
-    except ValueError:
-        state = {}
-    if not isinstance(state, dict):
-        state = {}
-    state["tri"] = {"last": kind, "asset_id": aid, "at_ns": now}
-    conn.execute("UPDATE app_state SET state_json=?,state_revision=state_revision+1,updated_at_ns=? WHERE id=1",
-                 (json.dumps(state, separators=(",", ":")), now))
+    """Advance host state_revision & timestamp without rewriting host state_json or custom columns."""
+    host_state.bump_host_revision_in_tx(conn, kind, str(aid or ""))
 
 
 def write(conn, kind, fn):
@@ -106,29 +96,111 @@ def save_asset(conn, aid, v, expected):
     now = time.time_ns()
     if aid is None:
         aid, rev = uuid.uuid4().hex, 1
-        conn.execute("INSERT INTO tri_assets VALUES(?,?,?,?,?,?,?,?,?,'',?)",
-                     (aid, v["name"], v["image_ref"], v["seed"], v["steps"], v["texture_size"],
-                      v["target_faces"], "draft", rev, now))
+        conn.execute(
+            "INSERT INTO tri_assets VALUES(?,?,?,?,?,?,?,?,?,'',?)",
+            (
+                aid,
+                v["name"],
+                v["image_ref"],
+                v["seed"],
+                v["steps"],
+                v["texture_size"],
+                v["target_faces"],
+                "draft",
+                rev,
+                now,
+            ),
+        )
     else:
         row = get(conn, aid)
         if row is None:
             raise Fail("tri.not_found", "Asset not found")
         if expected is not None and row["revision"] != expected:
-            raise Fail("tri.revision_conflict", "Asset changed since it was loaded",
-                       current_revision=row["revision"])
+            raise Fail(
+                "tri.revision_conflict",
+                "Asset changed since it was loaded",
+                current_revision=row["revision"],
+            )
         rev = row["revision"] + 1
         status = "draft" if any(row[k] != v[k] for k in GEN) else row["status"]
-        conn.execute("UPDATE tri_assets SET name=?,image_ref=?,seed=?,steps=?,texture_size=?,target_faces=?,"
-                     "status=?,revision=?,updated_ns=? WHERE id=?",
-                     (v["name"], v["image_ref"], v["seed"], v["steps"], v["texture_size"],
-                      v["target_faces"], status, rev, now, aid))
+        conn.execute(
+            "UPDATE tri_assets SET name=?,image_ref=?,seed=?,steps=?,texture_size=?,target_faces=?,"
+            "status=?,revision=?,updated_ns=? WHERE id=?",
+            (
+                v["name"],
+                v["image_ref"],
+                v["seed"],
+                v["steps"],
+                v["texture_size"],
+                v["target_faces"],
+                status,
+                rev,
+                now,
+                aid,
+            ),
+        )
     return aid, {"asset_id": aid, "revision": rev}
 
 
-def set_status(conn, aid, status, sha=None):
-    conn.execute("UPDATE tri_assets SET status=?,output_sha=COALESCE(?,output_sha),updated_ns=? WHERE id=?",
-                 (status, sha, time.time_ns(), aid))
+def set_status(conn, aid, status, sha=None, *, bump_revision: bool = False):
+    if bump_revision:
+        conn.execute(
+            "UPDATE tri_assets SET status=?,output_sha=COALESCE(?,output_sha),revision=revision+1,updated_ns=? WHERE id=?",
+            (status, sha, time.time_ns(), aid),
+        )
+    else:
+        conn.execute(
+            "UPDATE tri_assets SET status=?,output_sha=COALESCE(?,output_sha),updated_ns=? WHERE id=?",
+            (status, sha, time.time_ns(), aid),
+        )
     return aid, None
+
+
+def record_revision(
+    conn,
+    *,
+    revision_id: str,
+    asset_id: str,
+    op: str,
+    source_path: str,
+    output_path: str,
+    sha256: str,
+    vertex_count: int,
+    triangle_count: int,
+    meta: dict,
+) -> None:
+    conn.execute(REVISIONS_SCHEMA)
+    conn.execute(
+        "INSERT INTO tri_mesh_revisions(revision_id,asset_id,op,source_path,output_path,sha256,"
+        "vertex_count,triangle_count,meta_json,created_ns) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        (
+            revision_id,
+            asset_id,
+            op,
+            source_path,
+            output_path,
+            sha256,
+            int(vertex_count),
+            int(triangle_count),
+            json.dumps(meta, separators=(",", ":")),
+            time.time_ns(),
+        ),
+    )
+
+
+def list_revisions(conn, asset_id: str | None = None, limit: int = 50):
+    try:
+        if asset_id:
+            return conn.execute(
+                "SELECT * FROM tri_mesh_revisions WHERE asset_id=? ORDER BY created_ns DESC LIMIT ?",
+                (asset_id, int(limit)),
+            ).fetchall()
+        return conn.execute(
+            "SELECT * FROM tri_mesh_revisions ORDER BY created_ns DESC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return []
 
 
 def bump_state(db_path, kind, ref=""):
@@ -141,5 +213,5 @@ def bump_state(db_path, kind, ref=""):
     try:
         with closing(connect(db_path, False)) as conn:
             write(conn, kind, lambda _c: (str(ref or ""), None))
-    except (sqlite3.OperationalError, OSError):
+    except (sqlite3.OperationalError, OSError, Fail):
         pass

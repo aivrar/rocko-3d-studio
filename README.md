@@ -5,7 +5,7 @@
 
   <h1>Rocko 3D Studio</h1>
 
-  <p><strong>Local 3D Asset Factory for Agent Rocko with built-in Native MIT 3D Renderer &amp; WebGL2 PBR Viewport, Mesh LOD Budget Analyzer, and optional 1-click AI 3D pipelines.</strong></p>
+  <p><strong>Local 3D Asset-Production Studio for Agent Rocko with built-in Native MIT 3D Renderer &amp; WebGL2 PBR Viewport, Non-Destructive Mesh Repair/Processing, UV Unwrapping, PBR Texture Baking, Auto-Rigging, Animation Retargeting, Progressive QEM LOD Chains, Verified glTF 2.0 Export, and optional 1-click GPU AI pipelines.</strong></p>
 
   <p>
     <a href="https://github.com/aivrar/rocko-3d-studio/releases/latest"><img src="https://img.shields.io/github/v/release/aivrar/rocko-3d-studio?style=flat-square&color=3159ff" alt="Latest Release" /></a>
@@ -20,7 +20,7 @@
     <a href="https://agentrocko.com/manual/"><strong>User Manual</strong></a> ·
     <a href="https://github.com/aivrar/rocko-3d-studio/wiki"><strong>App Wiki</strong></a> ·
     <a href="CHANGELOG.md"><strong>Changelog</strong></a> ·
-    <a href="https://github.com/aivrar/rocko-3d-studio/releases"><strong>Releases (<code>v0.5.0</code>)</strong></a> ·
+    <a href="https://github.com/aivrar/rocko-3d-studio/releases"><strong>Releases (<code>v0.7.0</code>)</strong></a> ·
     <a href="https://agentrocko.com/projects/#rocko-apps"><strong>All 22 Rocko Apps</strong></a>
   </p>
 </div>
@@ -29,34 +29,34 @@
 
 ## What It Does
 
-**Rocko 3D Studio** (`v0.5.0`) brings native MIT offline 3D rendering, interactive WebGL2 PBR studio inspection, procedural modeling, Mesh LOD & Engine Budget analysis, and optional 1-click isolated AI 3D pipelines directly into [Agent Rocko](https://github.com/aivrar/AgentRocko) — with zero required pip packages in the base install.
+**Rocko 3D Studio** (`v0.7.0`) brings a complete, offline-first 3D asset-production pipeline directly into [Agent Rocko](https://github.com/aivrar/AgentRocko) — with zero required pip packages in the base install (`requirements: []`) and dynamic hardware discovery.
 
-- **Native MIT Offscreen 3D Renderer (`rocko_renderer`):** Renders `.obj`, `.glb`, `.gltf`, `.stl`, and procedural meshes directly to PNG in `beauty`, `clay`, `wireframe`, `normal`, and `depth` passes plus multi-frame turntables. Uses ModernGL when available and cleanly falls back to a deterministic Z-buffered software rasterizer (NumPy/Pillow or 100% pure-stdlib PNG).
-- **Native MIT WebGL2 PBR Viewport (`rocko_viewport`):** Offline Cook-Torrance GGX PBR + Studio Softbox IBL + Turntable Floor Grid + Contact AO + Wireframe/Normals modes with automatic Canvas2D fallback directly inside Agent Rocko's Canvas pane.
-- **Mesh LOD & Engine Budget Analyzer:** Pure-Python analyzer for STL, OBJ, GLTF, and GLB (including glTF 2.0 scene-graph instancing and transforms) with concrete polygon budgets and LOD targets.
-- **Optional 1-Click AI 3D Pipelines:** Isolated, off-`C:` installers with explicit license confirmation for [TRELLIS.2](https://github.com/microsoft/TRELLIS.2), TripoSR, UniRig, Hunyuan3D-2, HY-Motion 1.0, and NeRFStudio.
+- **Non-Destructive Mesh Pipeline & Real Repair (`mesh_repair`, `mesh_process`):** Welds coincident vertices, removes degenerate and duplicate faces, fixes half-edge winding and outward orientation, fills simple boundary holes, recomputes unit normals and MikkTSpace-style tangents, and normalizes scale/origin — writing verified immutable mesh revisions.
+- **Pure-Python UV Unwrapping & PBR Texture Baking (`uv_unwrap`, `texture_bake`):** Deterministic box, normal-chart island, planar, and cylindrical UV unwrapping writing verified `TEXCOORD_0` into GLB/OBJ, paired with UV-space normal, AO, curvature, roughness, and base-color PNG baking embedded directly into glTF 2.0 PBR materials.
+- **Auto-Rigging & Animation Retargeting (`rig_execute`, `animation_retarget`):** Generates fitted humanoid, quadruped, and prop skeletons with normalized `JOINTS_0` / `WEIGHTS_0` skinning (weights strictly summing to `1.0`) and retargets built-in presets or Mixamo/HY-Motion keyframe clips into verified glTF 2.0 animations.
+- **Progressive QEM LOD Chains & Engine Budgets (`lod_generate`, `mesh_budget_analyze`):** Generates strictly decreasing LOD0 / LOD1 / LOD2 mesh chains with verified GLB/OBJ exports alongside mobile, desktop WebGPU, and hero-prop triangle budget audits.
+- **Verified Multi-Asset Scene Export (`scene_export`):** Exports verified glTF 2.0 `.glb` or `.obj` scenes with Artifact Exchange v1 manifests and optional `rmm:` turntable handoffs for **Rocko Game Studio** and **Rocko Video Studio**.
+- **Native MIT Renderer & WebGL2 PBR Studio Viewport (`rocko_renderer`, `rocko_viewport`):** Built-in offscreen beauty/clay/wireframe/normal/depth/turntable PNG renderer and offline WebGL2 Cook-Torrance GGX PBR viewport featuring scene hierarchy, transform gizmos, PBR material inspector, 2D UV island viewer, bone-weight visualizer, animation timeline scrubber, and LOD comparison bars.
+- **Optional Packs & GPU AI Pipelines (`rocko-packs.json`):** Optional, license-badged packs (`blender-bpy`, `trimesh`, `manifold3d`, `open3d`, `xatlas`, `meshoptimizer`) plus 1-click isolated off-`C:` GPU AI pipelines for [TRELLIS.2](https://github.com/microsoft/TRELLIS.2), TripoSR, UniRig, Hunyuan3D-2, HY-Motion 1.0, and NeRFStudio.
 
 ## Install in Agent Rocko
 
 1. Download or launch [**Agent Rocko**](https://github.com/aivrar/AgentRocko/releases/latest) ([agentrocko.com](https://agentrocko.com/)).
 2. Open **Apps → Discover**, search `rocko-3d-studio` (or `topic:agent-rocko-app`), and click **Install**.
-3. Click **Open in Canvas** to inspect 3D meshes in the native WebGL2 PBR viewport, click **Render 3D PNG** for instant offscreen renders, or open **3D Engines & Install** to set up optional GPU AI pipelines.
+3. Click **Open in Canvas** to inspect, repair, unwrap, bake, rig, animate, decimate, render, and export verified glTF 2.0 assets immediately.
 
-## Agent Tools & Handoff
+## Agent Tools (27 Tools)
 
-`asset_list`, `asset_save`, `preflight`, `generate_3d`, `mesh_preview`, `asset_export`, `runtime_status`, `backend_catalog`, `rig_plan`, `procedural_3d_generate`, `mesh_repair`, `mesh_budget_analyze`, `splat_inspect`, `ashen_render_plan`, `rocko_render_execute`, `ashen_render_execute`, `backend_install`, `backend_install_status`, `backend_remove`, `backend_run`.
+`asset_list`, `asset_save`, `preflight`, `generate_3d`, `mesh_preview`, `asset_export`, `runtime_status`, `backend_catalog`, `rig_plan`, `procedural_3d_generate`, `mesh_repair`, `mesh_budget_analyze`, `splat_inspect`, `ashen_render_plan`, `rocko_render_execute`, `ashen_render_execute`, `backend_install`, `backend_install_status`, `backend_remove`, `backend_run`, `mesh_process`, `uv_unwrap`, `texture_bake`, `rig_execute`, `animation_retarget`, `lod_generate`, `scene_export`.
 
-- Input images are verified by `sha256` inside `data/inbox/` before GPU generation.
-- `generate_3d` runs as a GPU-leased background job writing `model.glb`, preview geometry (`positions.f32`, `indices.u32`), and `meta.json` under `data/assets/<asset_id>/`.
-- `rocko_render_execute` renders shaded beauty/clay/wireframe/normal/depth PNGs and turntable sequences into `data/renders/` immediately with zero external installs.
-- `procedural_3d_generate` creates a cube, pyramid, or hero `valkyrie_drone` PBR mesh as OBJ/glTF (and optionally attaches GLB + preview buffers to an asset).
-- `backend_install` / `backend_install_status` / `backend_remove` / `backend_run` manage native MIT engines and all 6 optional GPU AI 3D pipelines. See the [tool guide](docs/SKILL.md) for all parameters and license/regional notes.
+See the [tool guide](docs/SKILL.md) for parameters, side-effect contracts, and optional pack license terms.
 
 ## Development & Tests
 
 ```sh
-ruff check src tests
+ruff check --select E4,E7,E9,F src tests
 python -m pytest -q
+python -W error::ResourceWarning -m unittest discover -s tests
 node --test tests/ui.test.mjs
 ```
 
